@@ -82,7 +82,7 @@ always defer [defer+madvise] madvise never
 
 AnonHugePages:   12582912 kB       # 约 12 GiB 已真正以 2 MiB 透明大页落地
 HugePages_Total:     4096          # 预留了 4096 个 2 MiB 静态大页（共 8 GiB）
-HugePages_Free:       512          # 剩余 512 个未分配静态大页（1 GiB 仍被独占锁定）
+HugePages_Free:       512          # 池中剩余 512 个空闲大页（1 GiB 尚未被应用领走，但仍从普通内存扣除）
 Hugepagesize:        2048 kB
 ```
 
@@ -98,10 +98,10 @@ Hugepagesize:        2048 kB
 flowchart LR
   accDescr: 双路 NUMA 服务器架构示意图，展示 Socket 0 与 Socket 1 各自直连 128 GiB 本地内存，跨节点访问必须经过互联总线带来额外延迟，且默认本地优先分配可能导致单节点提前耗尽。
   subgraph N0["NUMA Node 0"]
-    C0["CPU Socket 0 (核心 0-15)"] --- M0["本地内存 128 GiB (距离 10)"]
+    C0["CPU Socket 0 (逻辑核 0-31)"] --- M0["本地内存 128 GiB (距离 10)"]
   end
   subgraph N1["NUMA Node 1"]
-    C1["CPU Socket 1 (核心 16-31)"] --- M1["本地内存 128 GiB (距离 10)"]
+    C1["CPU Socket 1 (逻辑核 32-63)"] --- M1["本地内存 128 GiB (距离 10)"]
   end
   C0 <-->|"跨节点互联总线 (距离 21: 延迟更高)"| C1
 ```
@@ -130,7 +130,7 @@ available: 2 nodes (0-1)
 node 0 size: 128940 MB
 node 0 free:   4210 MB     # Node 0 几乎耗尽！
 node 1 size: 129012 MB
-node 1 free: 112640 MB     # Node 1 空闲超 110 GiB，典型单节点失衡
+node 1 free: 112640 MB     # Node 1 空闲约 110 GiB，典型单节点失衡
 node distances:
 node   0   1
   0:  10  21
@@ -143,9 +143,9 @@ node   0   1
 - **`numa_miss`** ：原本想在本地分配，因本地不足被迫溢出到远端节点的页数；
 - **`numa_foreign`** ：本节点被其他节点溢过来占用的页数。若某节点 `numa_miss` 持续猛增，说明该节点已局部吃紧。
 
-处理 NUMA 失衡与跨节点访问，常用四项抓手：
+处理 NUMA 失衡与跨节点访问，主要有四项控制手段：
 
-1. **分清绑核与绑内存** ：`taskset` 或 `numactl --physcpubind=0-15` **只限制 CPU** ；控制内存落点必须用 `numactl --membind=0`（严格只用 node 0，满则 OOM）或 `numactl --preferred=0`（优先 node 0，满后允许溢出）。
+1. **分清绑核与绑内存** ：`taskset` 或 `numactl --physcpubind=0-31` **只限制 CPU** ；控制内存落点必须用 `numactl --membind=0`（严格只用 node 0，满则 OOM）或 `numactl --preferred=0`（优先 node 0，满后允许溢出）。
 2. **大内存单实例采用交错分配** ：对于单个进程占用超过单个 NUMA 节点容量的数据库或缓存（如 `180 GiB` 实例跑在双路 `256 GiB` 节点上），用 `numactl --interleave=all` 启动，把物理页轮询均匀铺在两个节点上，换取容量均衡与稳定带宽。
 3. **核对 `vm.zone_reclaim_mode` 与自动平衡** ：现代 Linux 默认 `vm.zone_reclaim_mode = 0`（本地节点满后优先向远端借页，而不是死磕本地回收）；`kernel.numa_balancing = 1` 会定期检测并把跨节点热页迁回近端，对多数服务有益，但极致低延迟服务若观测到周期性迁移抖动，可在压测对比后评估关闭。
 4. **容器环境看 `cpuset.mems`** ：容器内的 NUMA 可见节点受 cgroup 的 `cpuset.mems` 约束，容器里看到的拓扑与宿主机不一致属于正常现象，容量规划必须回到宿主机视角核对。
@@ -161,7 +161,7 @@ node   0   1
 > 1. `2 MiB` 大页将 TLB 覆盖面扩大 512 倍、页表与缺页降为 1/512，代价是 `2 MiB` 粒度下的内存放大、COW 放大与内存整理停顿；显式大页用规划换可预测延迟，THP 用自动化换省心，确认生效看 `AnonHugePages` 而非 `VmPTE`。
 > 2. 多路服务器的 NUMA 既是性能边界也是容量边界：遇到“整机还有余量却局部回收/抖动”，立刻用 `numactl --hardware` 与 `numastat` 查单节点失衡，并记住绑核与绑内存是两件独立的事。
 
-理解了单机内部从页表到回收、再到大页与 NUMA 的完整物理规律后，最后一道终极防线就是隔离与兜底：当一个失控服务真的撞穿内存上限，内核 OOM Killer 与 cgroup v2 究竟如何裁决？下一篇 [主机 OOM 与 cgroup v2 内存治理](05_主机OOM与cgroup%20v2内存治理.md) 我们收束本章的治理与取证闭环。
+理解了从页表到回收、再到大页与 NUMA 的单机物理规律后，最后一道兜底防线就是隔离与裁决：当失控服务真的撞穿内存上限，内核 OOM Killer 与 cgroup v2 如何执行查杀与留证？下一篇 [主机 OOM 与 cgroup v2 内存治理](05_主机OOM与cgroup%20v2内存治理.md) 将把整机与容器的内存防线完整串起。
 
 > [!info]- 参考资料
 > - **透明大页（THP）策略与统计字段** ：[Linux Kernel 6.8 Transparent Hugepage Support](https://docs.kernel.org/6.8/admin-guide/mm/transhuge.html)

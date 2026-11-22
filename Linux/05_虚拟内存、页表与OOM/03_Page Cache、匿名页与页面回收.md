@@ -48,7 +48,8 @@ $$
 其中 `TotalReserve` 是系统为紧急分配保留的低水位余量。
 
 > [!warning] `Cached` 包含 `Shmem`：没有 swap 时，`buff/cache` 会骗人
-> `free` 命令里的 `buff/cache` 汇总了 `Buffers`、`Cached` 与 `SReclaimable`，而 `/proc/meminfo` 的 `Cached` **包含了 `Shmem`** 。如果一台关闭 swap 的主机上 `/dev/shm` 或 tmpfs 占用了 `16 GiB`，`buff/cache` 看起来十分宽裕，但这 `16 GiB` 根本无法被回收。核对可用空间时必须把 `MemAvailable`、`Shmem` 与 `SUnreclaim` 放在一起看。
+> - **`buff/cache` 暗藏不可回收项** ：`free` 的 `buff/cache` 汇总了 `Buffers`、`Cached` 与 `SReclaimable`，而 `/proc/meminfo` 的 `Cached` 本身 **包含了 `Shmem`** 。
+> - **无 swap 时 `Shmem` 无法落盘** ：若关闭 swap 的主机上 `/dev/shm` 或 `tmpfs` 占了 `16 GiB`，`buff/cache` 账面看似宽裕，这 `16 GiB` 却根本无法回收。核对余量务必联动查看 `MemAvailable`、`Shmem` 与 `SUnreclaim`。
 
 ---
 
@@ -151,11 +152,15 @@ vmstat 1 5
 
 ```text
 procs -----------memory---------- ---swap-- -----io---- -system-- -------cpu-------
- r  b   swpd   free   buff  cache   si   so    bi    bo   in   cs us sy id wa st
- 2  0 102400 412800 512000 15925248  0    0    12    48  320  640  8  2 89  1  0  # 第1行：开机均值，忽略
- 1  0 102400 410240 512000 15926100  0    0     0    64  812 1420  6  2 92  0  0  # 第2行起：si/so 均为 0
- 3  0 102400 409600 512000 15926400  0    0     0    32  790 1380  7  2 91  0  0
+ r  b   swpd   free   buff    cache   si   so    bi    bo   in   cs us sy id wa st
+ 2  0 102400 412800 512000 17051648    0    0    12    48  320  640  8  2 89  1  0  # 第1行：开机均值，忽略
+ 1  0 102400 410240 512000 17052500    0    0     0    64  812 1420  6  2 92  0  0  # 第2行起：si/so 均为 0
+ 3  0 102400 409600 512000 17052800    0    0     0    32  790 1380  7  2 91  0  0
+ 1  0 102400 408960 512000 17053100    0    0     0    48  805 1405  6  2 92  0  0
+ 2  0 102400 409120 512000 17053020    0    0     0    16  784 1360  7  2 91  0  0
 ```
+
+（注：现代 `procps-ng` 中 `vmstat` 的 `cache` 列同时包含 `Cached` 与 `SReclaimable`，因此上述数值对应上方 `/proc/meminfo` 的 `15925248 + 1126400 = 17051648 kB`。）
 
 只要满足下面三条，就说明即便 `swpd` 非 0、历史上换出过冷页，当前系统依然 **没有内存压力** ：
 

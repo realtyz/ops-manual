@@ -11,15 +11,15 @@ updated: 2026-11-21
 
 # 主机 OOM 与 cgroup v2 内存治理
 
-凌晨两点，某采集服务突然退出，`systemctl status` 打印 `code=killed, status=9/KILL`（退出码 `137`）。值班同学顺手在事故单里记下“OOM 被杀”；另一边，Kubernetes 节点上 `MemAvailable` 还有 `8 GiB`，Pod 却反复 `OOMKilled`，有人因此怀疑监控或探针出了错。
+**内存上限首先是故障域隔离手段，其次才是容量规划工具。** 在真实排障中，进程退出码 `137` 并不自动等于 OOM，而宿主机 `MemAvailable` 还剩 `8 GiB` 时，单个 systemd 服务或容器依然可能反复触发 `OOMKilled`。
 
-这两起误判指向同一件事： **内存上限首先是可用性隔离手段，其次才是资源规划手段。** 只有把整机 OOM、cgroup v2 边界与 systemd 默认行为串在一起看，才能既准确定性，又在事故发生后保住证据。
+只有把整机 OOM Killer、cgroup v2 边界与 systemd 默认行为放在同一张图里看，才能既准确区分“撞谁的墙”，又在查杀发生后保住现场证据。
 
 ---
 
 ## 一、内存限制的四层防线：先搞清撞的是哪一堵墙
 
-一个进程触碰到内存天花板时，表现形式截然不同，取决于它撞上了四层中的哪一层：
+一个进程触碰到内存上限时，表现形式截然不同，取决于它撞上了四层中的哪一层：
 
 | 限制层级 | 控制载体 | 触顶后的行为 |
 | --- | --- | --- |
@@ -130,7 +130,7 @@ kernel: Memory cgroup out of memory: Killed process 4192 (order-worker) total-vm
 - `constraint=CONSTRAINT_MEMCG`：明确是 **cgroup 内存上限触发** ，与宿主机总剩余内存无关；
 - `oom_memcg=/system.slice/order-worker.service`：精确指向撞墙的控制组路径；
 - `anon-rss:512480kB` 对比 `file-rss:1024kB`：确认是应用自身匿名页把 `512 MiB` 上限吃穿，而非页缓存误占；
-- 若此时 `memory.events` 的 `oom_kill` 差值同步 `+1`，即可 100% 闭环定性。
+- 若此时 `memory.events` 的 `oom_kill` 差值同步 `+1`，即可完整坐实定性。
 
 ### 2. 如何安全地为历史无上限服务补配限额
 
@@ -141,7 +141,10 @@ kernel: Memory cgroup out of memory: Killed process 4192 (order-worker) total-vm
 3. **先设 `MemoryHigh=` 观察，再加 `MemoryMax=`** ：初值取实测峰值乘以安全系数（如 `1.3–1.5` 倍），切勿照抄其他服务的配置，并通过 drop-in 片段写入：
 
 ```bash
-# 使用 drop-in 覆盖配置，避免直接改动发行版原 unit 文件（变更操作）
+# 推荐方式：用 systemctl set-property 立即热更新运行态 cgroup 限额并持久化写入 drop-in（变更操作）
+systemctl set-property order-worker.service MemoryAccounting=yes MemoryHigh=800M MemoryMax=1G
+
+# 若同时需要配置非热生效属性（如 OOMPolicy=continue），可通过 drop-in 写入并择机重启服务
 systemctl edit order-worker.service
 ```
 
@@ -153,10 +156,10 @@ MemoryMax=1G
 OOMPolicy=continue
 ```
 
-4. **分批灰度与回滚预案** ：每批变更后紧盯 `memory.events` 中的 `high` 节流次数与业务 P99 延迟；若误判偏紧导致频繁节流，立刻回退 drop-in 并执行 `systemctl daemon-reload`（无须重启即可热更新多数 cgroup 资源限制属性）。
+4. **分批灰度与验收回滚** ：变更后先读 `memory.{high,max}` 确认内核已生效（手改 drop-in 仅跑 `daemon-reload` 不保热刷新，须用 `systemctl set-property` 或 `restart`）。若 `high` 节流频发，立刻用 `set-property` 调回 `infinity` 回退。
 
 > [!warning] 第一反应不要做什么
-> - **不要仅凭退出码 `137` 就把事故定性为 OOM** ：没有 `dmesg` / `systemd-oomd` 日志或 `memory.events` 增量佐证前，结论只能写“死于 `SIGKILL`，来源待核实”。
+> - **不要仅凭退出码 `137` 就把事故定性为 OOM** ：没有 `dmesg` / `systemd-oomd` 日志或 `memory.events` 增量佐证前，结论只能写“死于 `SIGKILL`，来源尚待核查”。
 > - **不要拿宿主机的 `MemAvailable` 去否定容器的 `OOMKilled`** ：先读 `oom_memcg=` 对应的 `memory.max`、`memory.peak` 与 `memory.stat`。
 > - **不要为了省资源把 `MemoryMax=` 压到历史峰值以下，也不要只设 `MemoryHigh=` 就以为拦得住泄漏** ：`high` 只限速不兜底，防拖垮整机必须配合合理的 `MemoryMax=`。
 

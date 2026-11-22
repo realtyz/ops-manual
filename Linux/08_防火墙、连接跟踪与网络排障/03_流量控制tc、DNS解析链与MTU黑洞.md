@@ -33,7 +33,7 @@ Linux 6.8 上日常运维最常碰到的出口队列规则集中在以下四类�
 | --- | --- | --- |
 | **`pfifo_fast`** | 老式三波段先入先出队列 | 容易在拥塞时引发严重缓冲膨胀，现代发行版已逐步淘汰 |
 | **`fq_codel`** | **现代 Linux 默认 qdisc** ；哈希分流公平排队 + CoDel 主动队列管理 | 当包在队列驻留超 `target 5ms` 时从队头主动轻丢控延迟，兼顾高吞吐与低抖动 |
-| **`fq`（Fair Queue）** | 按流哈希隔离，并严格执行内核 **TCP Pacing（发包平滑定速）** | **启用 BBR 拥塞控制的黄金搭档** ；把突发包按 `pacing_rate` 均匀吐出，防微突发冲垮交换机缓冲 |
+| **`fq`（Fair Queue）** | 按流哈希隔离，并严格执行内核 **TCP Pacing（发包平滑定速）** | **启用 BBR 拥塞控制的标准配套** ；把突发包按 `pacing_rate` 均匀吐出，防微突发冲垮交换机缓冲 |
 | **`tbf` / `htb`** | 令牌桶限速（单速整形）与分层令牌桶（多业务分带宽配额） | 多租户或混合部署主机上，限制备份流量不超过固定带宽上限 |
 
 [第 07 章](../07_网络协议栈、路由与连接生命周期/04_TCP状态机、BDP缓冲与拥塞控制.md) 指出开 BBR 需配 `fq`，因果就在这里：BBR 靠交付速率控速， **`fq`** 将 `sk_pacing_rate` 落到微秒级发包间隔，避免突发打爆浅缓冲交换机。
@@ -61,7 +61,7 @@ qdisc fq_codel 0: dev eth0 root refcnt 2 limit 10240p flows 1024 quantum 1514 ta
 
 排查出口限速或微突发时，重点连看三个数字： **`dropped`** 持续递增说明本机出口队列正在主动丢包； **`overlimits`** 飙升常见于配置了 `tbf` / `htb` 带宽硬限速并持续撞线； **`backlog`** 长期非零意味着出口持续拥塞排队。
 
-此外，排障演练中常借助 **`tc netem`** （Network Emulator）人为注入延迟、抖动或丢包来复现偶发慢请求，但它有两条不可逾越的铁律：
+此外，排障演练中常借助 **`tc netem`** （Network Emulator）人为注入延迟、抖动或丢包来复现偶发慢请求，但它有两条不可逾越的操作底线：
 
 - **仅作用于出口（Egress）** ：在 A 机网卡挂 `netem delay 50ms`，只拖慢 A 发往 B 的单程包；要模拟回程慢或双向抖动，须在对应发送端注入。
 - **绝对禁止在生产网卡或 `lo` 上执行** ：对 `lo` 注入延迟会连带拖垮本地 `127.0.0.53` DNS 存根与本机进程间通信！`netem` **只允许在实验机的独立 `ip netns` 命名空间** 里使用，实验完毕必须删除规则并复测 RTT 归位：
@@ -92,7 +92,7 @@ flowchart LR
 ```
 *图 08-03-01：Ubuntu 24.04 下应用视角名字解析全链路——`getent hosts` 完整走通整条链，而 `dig` 直连上游 DNS，天然看不到 `/etc/hosts`、`search` 域拼接与 `ndots` 放大。*
 
-拆解这条链路，四个高频卡点无所遁形：
+拆解这条链路，高频卡点主要集中在三处：
 
 1. **`/etc/nsswitch.conf` 决定先后顺序** ：常见配置为 `hosts: files dns`，意味着 `/etc/hosts` 里的陈旧静态记录会优先覆盖线上 DNS，而 `dig` 根本不读 `/etc/hosts`。
 2. **`127.0.0.53` 只是本地存根** ：Ubuntu 24.04 的 `/etc/resolv.conf` 常软链至 `/run/systemd/resolve/stub-resolv.conf`，`127.0.0.53` 是 **`systemd-resolved`** 本地缓存监听地址，真实上游需看 `resolvectl status`。
@@ -139,7 +139,7 @@ resolvectl statistics
 
 ## 三、Path MTU 黑洞深度拆解与 `nftables` MSS Clamping
 
-在 [第 07 章路由与路径边界](../07_网络协议栈、路由与连接生命周期/02_地址、邻居表、路由与策略路由.md) 我们已经认识了 `ping -M do` 快速验伤法。这里把数据包穿过隧道与防火墙时的完整“黑洞制造链”与现代 `nftables` 治本手段彻底打通。
+在 [第 07 章路由与路径边界](../07_网络协议栈、路由与连接生命周期/02_地址、邻居表、路由与策略路由.md) 我们已经建立了接口 MTU 与 TCP MSS 的基础概念。这里把数据包穿过隧道与防火墙时的完整“黑洞制造链”、`ping -M do` 探测与现代 `nftables` 治本手段彻底打通。
 
 ### 1. 为什么小包、`ping` 和三次握手全通，一传正文就死锁？
 
@@ -169,11 +169,11 @@ TCP 三次握手的 `SYN` / `SYN+ACK` 只有区区 60 字节左右，常规 `pin
 2. **网关精准兜底（`nftables` MSS Clamping）** ：当终端主机数量庞大、无法逐台调小接口 MTU 时，直接在隧道网关的 `forward` 链里拦截 TCP `SYN` 包，按出口路由 MTU 动态钳制 MSS，让两端在握手阶段就主动约定更小的报文段：
 
 ```bash
-# 在网关节点的 nftables forward 链启用动态 MSS 钳制（按路由表 MTU 自动计算）
-sudo nft add rule inet host_filter forward tcp flags syn tcp option maxseg size set rt mtu
+# 在网关节点的 nftables forward 链启用动态 MSS 钳制（双向匹配 SYN 与 SYN+ACK，排除异常 RST）
+sudo nft add rule inet host_filter forward tcp flags syn / syn,rst tcp option maxseg size set rt mtu
 
 # 若中间更远一跳的窄链路未被本机路由感知，可显式钳制到固定安全值（如 1360）
-sudo nft add rule inet host_filter forward tcp flags syn tcp option maxseg size set 1360
+sudo nft add rule inet host_filter forward tcp flags syn / syn,rst tcp option maxseg size set 1360
 ```
 
 3. **终端无权改中间设备时的兜底（PLPMTUD）** ：若黑洞出在不可控的第三方运营商或外部防火墙，可在发送端开启 **`net.ipv4.tcp_mtu_probing = 1`** （默认 `0`）。内核在检测到疑似 MTU 黑洞重传卡死时，会自动尝试用更小的 `tcp_base_mss` 重新探测突破死锁。
@@ -181,7 +181,7 @@ sudo nft add rule inet host_filter forward tcp flags syn tcp option maxseg size 
 > [!tip] 千万别在防火墙里一刀切 `drop` 所有 ICMP / ICMPv6
 > 不少老旧脚本为“防 ping”整条丢弃 `icmp` / `icmpv6`，不仅毁掉 PMTUD（`frag-needed` / `packet-too-big`），在 IPv6 下还会掐死邻居发现（NDP）导致失联。精确放行必要差错类型才是现代加固姿势。
 
-在调整出口队列、排查解析慢或处理 MTU 黑洞时，以下三条动作红线务必提前避开：
+---
 
 > [!warning] 第一反应不要做什么
 > - **不要在生产网卡或 `lo` 上执行 `tc netem`** ：它会实时扭曲全机业务与本地存根通信，故障注入仅限实验机独立 `ip netns`。
@@ -195,7 +195,7 @@ sudo nft add rule inet host_filter forward tcp flags syn tcp option maxseg size 
 > 2. 查域名解析先用 `time getent hosts` 复现 NSS 路径，再用 `resolvectl` 查 `127.0.0.53` 背后上游，警惕容器 `ndots:5` 叠乘 `search` 域的查询放大。
 > 3. “小包通、大包卡”是路径 MTU 黑洞，用 `ping -M do -s` 二分定性；治本应放通 ICMP `frag-needed` / `packet-too-big` 并对齐 MTU，网关可用 `nftables` 动态钳制 MSS。
 
-当上述任意一层异常，现场往往只见同一句“接口超时”。如何不重启、不清空防火墙，自底向上用 `ip -s`、`ethtool`、`nstat`、`ss` 与 `tcpdump` 拼出证据链？下一篇 [分层网络排障与抓包证据链](04_分层网络排障与抓包证据链.md) 给出闭环。
+当上述任意一层异常，现场往往只见同一句“接口超时”。如何不重启、不清空防火墙，自底向上用 `ip -s`、`ethtool`、`nstat`、`ss` 与 `tcpdump` 拼出证据链？下一篇 [分层网络排障与抓包证据链](04_分层网络排障与抓包证据链.md) 给出完整方法。
 
 > [!info]- 参考资料
 > - **`tc` 与 `fq_codel` 手册** ：[tc(8)](https://man7.org/linux/man-pages/man8/tc.8.html) · [tc-fq_codel(8)](https://man7.org/linux/man-pages/man8/tc-fq_codel.8.html)

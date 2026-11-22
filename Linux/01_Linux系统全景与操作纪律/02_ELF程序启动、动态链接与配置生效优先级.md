@@ -85,7 +85,7 @@ ldconfig -p | grep libcustom
 LD_DEBUG=libs /opt/order/bin/order-worker --version 2>&1 | head -n 20
 ```
 
-典型输出与持久修复闭环：
+典型输出与持久修复步骤：
 
 ```text
  0x0000000000000001 (NEEDED)        Shared library: [libcustom.so.2]
@@ -120,7 +120,7 @@ ldconfig -p | grep libcustom.so.2   # 复核缓存已指向预期路径
 3. **有没有被更高优先级目录或更靠后的文件名覆盖？** 这是多目录 `*.d` 体系的核心裁决点。
 4. **改完后是否显式重载，重启后能否保持？** 区分重读配置与重启进程，持久性以重启后仍成立为准。
 
-### 1. 通用 `*.d` 多目录覆盖两条铁律
+### 1. 通用 `*.d` 多目录覆盖两条核心规则
 
 现代 Linux 的核心机制（`sysctl.d`、`systemd.unit`、`tmpfiles.d`、`modules-load.d`）统一遵循多目录 drop-in 优先级，从高到低为：
 
@@ -131,30 +131,18 @@ ldconfig -p | grep libcustom.so.2   # 复核缓存已指向预期路径
 | **3** | `/usr/local/lib/<组件>.d/` | 本地自编译软件默认配置 | 优先级高于系统包 |
 | **4（最低）** | `/usr/lib/<组件>.d/` | 发行版包维护的出厂默认配置（建议前缀 `10–50`） | **严禁直接编辑** ，升级会被静默覆盖 |
 
-所有 `*.conf` 文件在合成时遵循 **两条铁律** ：
+所有 `*.conf` 文件在合成时遵循 **两条核心规则** ：
 
 - **同名跨目录：高优先级整份遮蔽低优先级** 。`/etc/sysctl.d/50-default.conf` 会让 `/usr/lib/sysctl.d/50-default.conf` 整份失效；在 `/etc` 下建同名软链指向 `/dev/null` 即可彻底屏蔽（mask）发行版默认文件。
 - **异名跨目录：合并后按文件名字典序排列，后者胜出** 。不同名文件无论位于 `/usr/lib` 还是 `/etc`，均按 ASCII 字典序依次生效（如 `10-net.conf` → `50-default.conf` → `99-tuning.conf`），同名键以最后加载者为准。
 
-### 2. 经典陷阱：改 `/etc/sysctl.conf` 为何重启失效
+### 2. 覆盖规则引例：改 `/etc/sysctl.conf` 为何重启失效
 
-许多运维习惯编辑 `/etc/sysctl.conf` 后跑 `sysctl -p`，当场验过生效，重启却打回原形。根因正是执行路径与字典序叠加：
+以 `sysctl.d` 作个紧凑引例：不少运维改完 `/etc/sysctl.conf` 后只跑 `sysctl -p`（不带参数时仅读单文件，跳过 `sysctl.d/`），当场验收生效，重启却退回旧值。
 
-- **`sysctl -p` 只读单文件** ：不带参数时它仅加载 `/etc/sysctl.conf`，跳过整个 `sysctl.d/`；开机时则由 `systemd-sysctl.service` 按 `sysctl.d(5)` 全量加载。
-- **兼容软链被靠后文件覆写** ：`systemd-sysctl` 不直读 `/etc/sysctl.conf`，Ubuntu 24.04 靠 `99-sysctl.conf -> ../sysctl.conf` 兼容；若目录里有 `99-tuning.conf`（`t > s`），重启就会覆写前者。
+原因就在开机加载路径与字典序叠加：开机由 `systemd-sysctl.service` 全量扫描 `sysctl.d/`，Ubuntu 24.04 依靠软链 `/etc/sysctl.d/99-sysctl.conf -> ../sysctl.conf` 兼容旧文件；若同目录存在 `99-tuning.conf`（ASCII 序 `t > s`），重启就会覆写前者。
 
-排障与验收不要靠肉眼翻目录，直接看真实生效序列并按开机路径全量重载：
-
-```bash
-# 1) 按实际生效先后打印所有 sysctl.d 片段及来源路径（谁在最后谁赢）
-systemd-analyze cat-config sysctl.d | grep -E '^#|net\.core\.somaxconn|vm\.swappiness'
-
-# 2) 按与开机一致的全量规则重载内核参数（而非只读单文件的 sysctl -p）
-sudo systemctl restart systemd-sysctl
-sudo sysctl --system | grep -E 'Applying|somaxconn|swappiness'
-```
-
-内核启动参数与 `sysctl` 专题见第 02 章；systemd Unit 的 Drop-in 置空语法与 `daemon-reload` 边界见 [第 10 章 Unit 装载链、优先级与热重载边界](../10_systemd、服务托管与定时任务/01_Unit装载链、优先级与热重载边界.md)。
+排查此类多目录覆盖不必肉眼翻目录，直接跑 `systemd-analyze cat-config sysctl.d` 即可按实际加载顺序打印生效序列。完整的 `sysctl` 全量重载命令链与模块加载时序见 [内核启动参数、sysctl 与模块管理](../02_启动流程、内核参数与崩溃留证/03_内核启动参数、sysctl与模块管理.md) ；systemd Unit 的 Drop-in 置空语法与 `daemon-reload` 边界见 [第 10 章 Unit 装载链、优先级与热重载边界](../10_systemd、服务托管与定时任务/01_Unit装载链、优先级与热重载边界.md) 。
 
 > [!warning] 第一反应不要做什么
 > - **不要改完 `/etc/ld.so.conf.d/` 就直接重启服务** ：务必先跑 `sudo ldconfig` 重建缓存并复验 `ldconfig -p`。

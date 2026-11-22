@@ -10,7 +10,7 @@ created: 2026-11-22
 updated: 2026-11-22
 ---
 
-# 强制访问控制MAC、沙箱与审计留痕
+# 强制访问控制 MAC、沙箱与审计留痕
 
 前面三篇把“身份入口、文件五道闸门、提权面收敛”全部扎紧了，但还有一道致命裂缝没堵住：假如 Nginx 已经以非 root 的 `www-data` 身份运行且零 Capabilities，可应用代码出现路径遍历漏洞，攻击者照样能用 `www-data` 合法读遍所有全局可读配置，或往 `www-data` 属主目录写入后门。
 
@@ -100,7 +100,7 @@ flowchart LR
 
 - **持久化规则落点** ：临时 `auditctl` 重启即失，须落盘 `/etc/audit/rules.d/*.rules` 并用 `augenrules --load` 生效。常用两类规则：文件监控（`-w /etc/sudoers -p wa -k sudoers`）与系统调用监控（`-a always,exit -F arch=b64 -S execve -F euid=0`）。
 - **防审计反杀磁盘** ：必须在 `/etc/audit/auditd.conf` 中核对 `max_log_file`、`num_logs`、`space_left_action` 与 `disk_full_action`，防止高频审计规则把 `/var/log/audit` 撑爆甚至触发停机动作。
-- **取证检索两处暗坑** ：第一，`ausearch` 在脚本或管道里若未断开标准输入可能挂起等待，务必加 **`</dev/null`** 或 `-if /var/log/audit/audit.log`；第二，`ausearch` 返回 `<no matches>` 可能受 `log_format` 配置影响， **空结果不等于没发生** ，须用 `grep` 直接复核原始审计日志。
+- **取证检索两处暗坑** ：第一，`ausearch` 在脚本或管道中未断开标准输入易挂起，须加 **`</dev/null`** 或 `-if`；第二，返回 `<no matches>` 可能因未装 `auditd`（日志落内核）、`log_format=NOLOG` 或归档所致，须核查 `journalctl -k` 或 `grep` 原日志。
 
 配合软件完整性校验（Ubuntu 用 `dpkg -V`，RHEL 9 用 `rpm -Va`，注意非 root 执行会因无权读敏感文件输出 `?????????`，须用 root 复核）与内存侧易失现场（`ps --forest auxf`、`ss -antup`、`/proc/<pid>/exe`），即可拼出完整可信的时间线。
 
@@ -117,6 +117,7 @@ grep -E '^(NoNewPrivs|Seccomp|Seccomp_filters):' /proc/3104/status
 
 # 2. Ubuntu 24.04 AppArmor 核对与审计日志交叉检索
 sudo aa-status | head -n 8
+# Ubuntu 24.04 默认未装 auditd 时改查 journalctl -k | grep apparmor
 sudo grep 'apparmor="DENIED"' /var/log/audit/audit.log | tail -n 3
 
 # 3. RHEL 9 SELinux 为自定义网站目录与端口做最小持久化修复（不关 Enforcing！）
@@ -159,7 +160,7 @@ type=SYSCALL msg=audit(2026-11-22 08:41:12.104:882) : arch=x86_64 syscall=openat
 > - **不要在疑似入侵时立刻重启主机或只查 `history`** ：重启会瞬间清空进程内存、网络连接与 `/proc/<pid>/exe` 证据，`history` 也完全不可信。
 > - **不要把所有安全 `sysctl` 无脑拉到最严** ：提前核对并演练排障工具在收紧参数后的降级可用性。
 
-至此，我们把强制访问控制、现代内核沙箱与审计留痕的全部核心机制串联完毕。
+---
 
 > [!summary] 本篇骨架结论
 > 1. AppArmor（Ubuntu 24.04 默认，路径模式）与 SELinux（RHEL 9 默认，上下文标签随 inode 走）均为独立于属主意愿的 MAC；拒绝日志随 `auditd` 启停在 `/var/log/audit/audit.log` 与 `dmesg` 之间切换，修复须落在标签/端口/布尔值/局部规则并切回强制模式。

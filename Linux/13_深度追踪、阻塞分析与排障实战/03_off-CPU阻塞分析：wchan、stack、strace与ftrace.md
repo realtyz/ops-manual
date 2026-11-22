@@ -52,7 +52,7 @@ flowchart TD
 
 ### 1. 用 `pidstat -w -t` 坐实“主动让核”
 
-先回接第 12 章的线程视角：对目标 PID 执行 `pidstat -u -w -t -p <pid> 1 3` 。如果大量工作线程同时呈现 **低 `%CPU` + 极高自愿上下文切换（`cswch/s`）+ 极低非自愿切换（`nvcswch/s`）** ，说明它们根本不是在抢核，而是在高频主动让出 CPU 等待某样外部条件或锁。
+先回接第 12 章的线程视角：对目标 PID 执行 `pidstat -h -u -w -t -p <pid> 1 3` 。如果大量工作线程同时呈现 **低 `%CPU` + 极高自愿上下文切换（`cswch/s`）+ 极低非自愿切换（`nvcswch/s`）** ，说明它们根本不是在抢核，而是在高频主动让出 CPU 等待某样外部条件或锁。
 
 ### 2. 用 `/proc/<pid>/wchan` 多次切片看阻塞函数
 
@@ -144,7 +144,7 @@ flowchart TD
 
 > [!tip] 用完 `ftrace` 必须做“三清零复位”
 > `tracefs` 开关是 **全机持久内核状态** ——即使按 `Ctrl+C` 退出终端，忘了关开关，内核仍会在后台持续写入追踪事件！
-> 采完务必执行三清零：`tracing_on` 写 `0` 、已开事件 `enable` 写 `0` 、`set_ftrace_pid` 与 `current_tracer` 复位为空和 `nop` （日常可用 `trace-cmd` 自动清理）。
+> 采完务必执行三清零：`tracing_on` 写 `0` 、已开事件 `enable` 写 `0` 、 **`set_event_pid`** （动态函数追踪为 `set_ftrace_pid`）与 `current_tracer` 复位为空和 `nop` （日常可用 `trace-cmd` 自动清理）。
 
 ---
 
@@ -153,8 +153,8 @@ flowchart TD
 在 `app-node-01` 上面对 `perf top` 安静但 P99 飙升的 `api-server`（PID `2418`），按由轻到重的纪律执行以下取证流程：
 
 ```bash
-# 1. 零开销确认高自愿切换与低 CPU（判断是否陷入阻塞等待）
-pidstat -u -w -t -p 2418 1 3
+# 1. 零开销确认高自愿切换与低 CPU（-h 单行合表，判断是否陷入阻塞等待）
+pidstat -h -u -w -t -p 2418 1 3
 
 # 2. 零侵入连采 10 轮所有线程的 wchan 分布（拒绝单次快照误判）
 for i in $(seq 1 10); do
@@ -169,11 +169,14 @@ sudo cat /proc/2418/task/2425/stack
 sudo timeout 5 strace -c -f -e trace=futex,fsync,fdatasync,write,epoll_wait -p 2418
 
 # 5. 高并发下用 ftrace 静态 tracepoint 短采 3 秒刷盘事件，随后立即三清零复位
+# 注意：事件过滤文件为 set_event_pid（非函数追踪用的 set_ftrace_pid）；
+# 多线程进程须写入各线程 TID（若需追踪新建子线程，另开启 options/event-fork）
 T=/sys/kernel/tracing
-sudo sh -c "echo 0 > $T/tracing_on; echo > $T/trace; echo 2418 > $T/set_ftrace_pid"
+sudo sh -c "echo 0 > $T/tracing_on; echo > $T/trace; echo > $T/set_event_pid"
+for tid in /proc/2418/task/*; do echo "${tid##*/}" | sudo tee -a "$T/set_event_pid" >/dev/null; done
 sudo sh -c "echo 1 > $T/events/syscalls/sys_enter_fdatasync/enable; echo 1 > $T/tracing_on"
 sudo timeout 3 cat "$T/trace_pipe" | head -n 20
-sudo sh -c "echo 0 > $T/tracing_on; echo 0 > $T/events/syscalls/sys_enter_fdatasync/enable; echo > $T/set_ftrace_pid"
+sudo sh -c "echo 0 > $T/tracing_on; echo 0 > $T/events/syscalls/sys_enter_fdatasync/enable; echo > $T/set_event_pid"
 ```
 
 对照前 3 步与第 5 步，整条阻塞因果链已水落石出。唯一缺口在于：`wchan`/`stack` 不算耗时，`ftrace` 高频原始日志搬回用户态统计偏重——这正是 eBPF 的登场时机。

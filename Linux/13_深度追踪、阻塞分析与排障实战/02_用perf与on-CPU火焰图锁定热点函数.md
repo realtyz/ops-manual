@@ -48,13 +48,13 @@ $$
 
 > [!warning] 云主机与混合核的 PMU 静默陷阱
 > 许多虚拟化云主机出于隔离考虑未将物理 PMU 透传给 Guest，此时 `perf stat -e cycles` 会明确打印 **`<not supported>`** 。
-> 千万不要凭“`perf record -e cycles` 退出码为 0 且写出了 `perf.data`”就断定硬件计数器可用——在混合拓扑或受限环境下，`perf record` 实际落盘的可能是软件事件 **`task-clock`** ！验收铁律只有两条：先看 `perf stat -e cycles` 有无 `<not supported>` ，录完再用 `perf evlist -i perf.data` 核对实际事件名。
+> 切忌仅凭 `perf record -e cycles` 返回 `0` 且生成 `perf.data` 就认为硬件计数器生效——受限或混合拓扑下，`perf record` 可能静默回退为软件事件 **`task-clock`** 。核验办法只有两条：先看 `perf stat -e cycles` 有无 `<not supported>` ，录完再用 `perf evlist -i perf.data` 确认落盘事件名。
 
 ---
 
 ## 二、`perf record` 安全采样纪律与调用栈还原
 
-确认方向在代码热点后，用 **`perf record`** 对目标进程做周期性调用栈采样。在生产节点上执行采样，必须守住三条铁律：
+确认方向在代码热点后，用 **`perf record`** 对目标进程做周期性调用栈采样。在生产节点上执行采样，必须守住三条硬底线：
 
 1. **频率锁定 `99 Hz`** ：系统与业务心跳常按 `10 ms`（`100 Hz`）触发，选互质的 **`99 Hz`** 可打破锁相共振，并把 8 核 30 秒最大样本数封顶在 $8 \times 99 \times 30 = 23,760$ 条（CPU 扰动 `< 1%–2%`）。
 2. **强制 `timeout` 与落盘隔离** ：采集时长控在 `15–30 s` ，`-o /var/tmp/...` 指向独立充裕目录，防止写爆 `/` 或 `tmpfs` 。
@@ -100,7 +100,7 @@ $$
       <======== 横轴：按函数名字母排序聚合，框宽 = CPU 采样占比（绝非时间顺序） ========>
 ```
 
-读懂任何一张 on-CPU 火焰图，死守四条黄金法则就够了：
+读懂任何一张 on-CPU 火焰图，抓住四条读图要领就够了：
 
 1. **横轴（X 轴）不是时间先后，是采样占比宽度** ：所有相同调用前缀会被合并，再按函数名字母排序。 **一个框越宽，它（含子调用）占总 CPU 采样的比例就越高。** 若同一函数被不同父函数调用，会分散在多处，需累加宽度。
 2. **纵轴（Y 轴）不是耗时，是调用栈深度** ：从下往上是从父函数到子函数。遇到又瘦又高的“尖塔”，只代表业务框架封装了十几层，绝不是性能瓶颈！
@@ -157,14 +157,23 @@ sudo perf script -i /var/tmp/api-2418.perf.data > /var/tmp/api-2418.stacks
     820,400,000  branches
      11,485,600  branch-misses             #  1.40 % of all branches（正常）
 
-# perf report --stdio --no-children 节选（直接聚焦 Self 自身占比）
+# 场景 B：低 IPC 内存/缓存停顿型（跨 NUMA 随机哈希查表对照）
+ 28,400,000,000  cycles                    # 2.84 GHz
+ 11,360,000,000  instructions              #  0.40 insn per cycle  <- IPC 偏低，大量周期卡在等内存！
+    420,000,000  cache-references
+    163,800,000  cache-misses              # 39.00 % of all cache refs（末级缓存严重失手）
+    960,000,000  branches
+     10,560,000  branch-misses             #  1.10 % of all branches（正常）
+     58,400,000  dTLB-load-misses          # 页表快表频发未命中，须联动 numastat 与大页核查
+
+# 场景 A 对应的 perf report --stdio --no-children 节选（直接聚焦 Self 自身占比）
 # Overhead  Command     Shared Object       Symbol
     46.30%  api-server  libpcre2-8.so.0     [.] pcre2_match_internal   # 宽平顶山真凶！
     22.15%  api-server  api-server          [.] json_encode_object
      5.80%  api-server  libc.so.6           [.] __memmove_avx_unaligned
 ```
 
-把两份证据拼起来即可定性：`IPC = 1.72` 排除了内存停顿，`perf report` `Self` 榜首为 `pcre2_match_internal`（`46.3%`），直指业务路由热路径上的低效正则回溯。
+两类场景对比分明：场景 A 中 `IPC = 1.72` 排除了访存停顿，`perf report` `Self` 榜首为 `pcre2_match_internal`（`46.3%`），直指热路径低效正则回溯；场景 B 虽同样打满单核，但 `IPC = 0.40` 叠加 `39.00%` 缓存失手与高 `dTLB` 未命中，暴露了访存停顿本质，应优先查 NUMA 与数据局部性。
 
 > [!warning] 第一反应不要做什么
 > - **不要把 `perf record` 频率盲目调成 `-F 4000` 以上且不限时** ：高频叠加 `dwarf` 会打爆环形缓冲丢样本，甚至写满磁盘。

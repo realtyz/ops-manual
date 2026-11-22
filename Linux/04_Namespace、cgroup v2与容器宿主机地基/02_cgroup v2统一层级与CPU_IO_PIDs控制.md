@@ -12,9 +12,9 @@ updated: 2026-11-22
 
 # cgroup v2 统一层级与 CPU、I/O、PIDs 控制
 
-线上常遇到两类令人费解的告警：一是一个核心微服务平均 CPU 使用率只有 `30%` ，可接口 P99 延迟每隔百毫秒就甩出 `80 ms` 毛刺；二是另一个容器内存充裕、宿主机 `pid_max` 高达四百万，应用却在创建新线程时反复报错 `Resource temporarily unavailable` 。
+**资源上限首先是收窄故障爆炸半径的可用性护栏，其次才是容量规划手段。** 在宿主机内核里，这道护栏由 **cgroup v2（Control Groups Version 2）** 统一记账并强制执行。
 
-这两起故障表面风马牛不相及，背后撞的却是同一套内核资源账本—— **cgroup v2（Control Groups Version 2）** 。 **资源上限首先是可用性隔离手段（收窄故障爆炸半径），其次才是容量规划手段** ；撞上不同性质的资源墙，表现形态与排障证据链截然不同。
+撞上不同性质的资源墙，现场症状截然不同：速率型限额会让平均 CPU 仅 `30%` 的服务每隔百毫秒甩出几十毫秒延迟毛刺；计数型限额则会在内存充裕、宿主机 `pid_max` 高达四百万时，直接用 `Resource temporarily unavailable` 拦下新线程创建。
 
 ---
 
@@ -30,7 +30,7 @@ updated: 2026-11-22
 
 早期的 cgroup v1 允许 CPU、内存、I/O 各自挂载独立的目录树，同一进程可能分属几套互不关联的分支，导致“页缓存异步回写归不到原容器 I/O 账本上”等顽疾。自 **Ubuntu 24.04（Linux 6.8+）与现代发行版** 起，系统默认启用纯 **cgroup v2 统一层级** ，统一挂载于 `/sys/fs/cgroup` 。
 
-### 统一层级树的两条铁律
+### 统一层级树的两条核心规则
 
 ```mermaid
 flowchart TD
@@ -44,7 +44,7 @@ flowchart TD
 ```
 *图 04-02-01：cgroup v2 统一单树模型——所有控制器共享同一棵目录树，进程只挂载在叶子节点，父节点配额构成所有子节点的共同上界。*
 
-理解这棵树只需牢记两条铁律：
+理解这棵树只需牢记两条核心规则：
 
 1. **无内部进程规则（No Internal Processes）** ：除根节点外，只要一个目录通过 `cgroup.subtree_control` 向子节点启用了任意控制器，该目录自身就 **不能再直接放入进程** （往其 `cgroup.procs` 写 PID 会报 `EBUSY` ），进程必须落在最底层叶子组里。
 2. **自顶向下逐级启用与委派** ：父目录的 `cgroup.controllers` 列出“可用控制器”，向 `cgroup.subtree_control` 写入 `+cpu +io +pids` 才会把对应接口下发给直接子目录；且 **父节点的硬上限自动覆盖整棵子树** ，子节点设得再大也冲不破父目录边界。
@@ -77,7 +77,7 @@ $$
 | `usage_usec` | 组内累计消耗 CPU 时间（`user_usec + system_usec`） | 取时间区间差值除以采样秒数，得到真实核数消耗 |
 | `nr_periods` | 截至目前流逝的配额周期总数（仅配置 `cpu.max` 时递增） | 作为分母计算节流周期占比 $\frac{\Delta \text{nr\_throttled}}{\Delta \text{nr\_periods}}$ |
 | `nr_throttled` | 组内因配额耗尽被强行冻结的周期次数 | 差值持续飙高（如占 `nr_periods` 超过 `10%–20%` ）即坐实严重限流 |
-| `throttled_usec` | 全组因节流被迫空等的累计微秒数 | 与应用 P99 延迟尖刺时间轴对齐，核对线程数与 `cpu.max` 是否错配 |
+| `throttled_usec` | 跨所有被限流 per-CPU 队列累加的累计节流核时（微秒） | 与 P99 延迟尖刺对齐，勿直接除以 `nr_throttled` 当作单线程墙上冻结时长 |
 | `nr_bursts` / `burst_usec` | 配合 `cpu.max.burst` 借用历史结余突发额度的次数与时长 | 面向偶发短突刺业务，可借未用完的余量平滑小毛刺 |
 
 ### 2. `cpu.weight` 与 `cpuset`：权重争抢与物理核圈定
@@ -89,13 +89,13 @@ $$
 
 ## 三、PIDs 与 I/O 控制器：任务数硬顶与写回限速前提
 
-### 1. PIDs 控制器：揭开 `fork` 报 `EAGAIN` 的四层天花板
+### 1. PIDs 控制器：揭开 `fork` 报 `EAGAIN` 的四层上限
 
-`pids.max` 约束该控制组及其子树内 **所有进程与内核线程（task）的总数** ，是防御 fork 炸弹或线程泄漏拖垮整机的第一道闸门（对应 systemd 的 `TasksMax=` ）。
+`pids.max` 约束该控制组及其子树内 **所有进程与用户线程（task）的总数** （内核线程归属根 cgroup，不计入业务 `pids.max` ），是防御 fork 炸弹或线程泄漏拖垮整机的第一道闸门（对应 systemd 的 `TasksMax=` ）。
 
-当应用创建进程或线程抛出 `Resource temporarily unavailable`（errno `EAGAIN` ）时，不要凭感觉乱调参数，内核里一共有 **四道独立天花板** 都会给出同一个 `EAGAIN` ：
+当应用创建进程或线程抛出 `Resource temporarily unavailable`（errno `EAGAIN` ）时，不要凭感觉乱调参数，内核里一共有 **四道独立上限** 都会给出同一个 `EAGAIN` ：
 
-| 天花板层级 | 核对接口 | 作用维度与关键特征 |
+| 上限层级 | 核对接口 | 作用维度与关键特征 |
 | --- | --- | --- |
 | **1. cgroup `pids.max`** | `/sys/fs/cgroup/.../pids.max` 与 `pids.events` | 约束整个控制组（含 root 进程）；撞顶时 **`pids.events` 的 `max` 计数递增** |
 | **2. `RLIMIT_NPROC`** | `/proc/<pid>/limits`（`Max processes`） | 按 **real UID** 计数； **UID 0（root）完全豁免** （见 [第 03 章](../03_进程、信号与调度/04_CPU调度、EEVDF直觉与进程资源边界.md) ） |
@@ -135,7 +135,7 @@ cgroup v2 通过四道水位（`memory.min` 硬保护、`memory.low` 软保护�
 ```bash
 # 1. 确认宿主机已运行在纯 cgroup v2 统一层级，并查看目标进程所属控制组路径（只读）
 stat -fc %T /sys/fs/cgroup                     # 输出 cgroup2fs 即为纯 v2
-cat /proc/5820/cgroup                          # 示例输出：0::/system.slice/api-server.service
+cat /proc/2418/cgroup                          # 示例输出：0::/system.slice/api-server.service
 
 # 2. 核对父目录启用了哪些控制器，以及本组的 CPU、PIDs 与 IO 限额（只读）
 CG=/sys/fs/cgroup/system.slice/api-server.service
@@ -155,11 +155,13 @@ cat "${CG}/cpu.stat"; sleep 10; cat "${CG}/cpu.stat"
 
 ```text
 # 10 秒间隔前后增量（10 秒 = 100 个 100ms 周期）
-Δusage_usec     = 6400000    # 10 秒仅耗 6.4 核秒 → 平均仅 0.64 核（占 2 核配额的 32%！）
+Δusage_usec     = 6400000    # 10 秒耗 6.4 核秒 → 平均 0.64 核（占 2 核配额的 32%）
 Δnr_periods     = 100        # 经过 100 个配额周期
-Δnr_throttled   = 42         # 其中 42 个周期被强行冻结（节流率高达 42%！）
-Δthrottled_usec = 2850000    # 累计被强制挂起 2.85 秒 → 业务 P99 毛刺铁证！
+Δnr_throttled   = 28         # 28 个突发周期耗 5.6 s + 其余 72 周期耗 0.8 s（节流率 28%）
+Δthrottled_usec = 3920000    # 跨被限流 per-CPU 队列累加的 3.92 s 核时
 ```
+
+留意 `Δthrottled_usec` 的真实含义：内核将每个被限流 per-CPU 队列的挂起时间 **累加** 进 `throttled_usec` ，多核并发节流时单周期累加值可远超 `100 ms` 。切勿直接除以 `Δnr_throttled` 当作单线程墙上冻结时长；单周期墙上冻结上限仍按上文 `cpu.max` 公式推算（本例 8 核为 `75 ms` ）。
 
 若想在宿主机安全演练 `pids.max` 或 `io.max` 约束而不污染系统树，可直接借助 `systemd-run` 创建随用随毁的临时控制组：
 

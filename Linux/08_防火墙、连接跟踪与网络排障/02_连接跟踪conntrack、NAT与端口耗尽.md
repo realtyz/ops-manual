@@ -20,7 +20,7 @@ updated: 2026-11-21
 
 ## 一、`nf_conntrack` 状态机与“按需激活”真相
 
-你在上一篇写下 `ct state { established, related } accept` 或配置了一条 SNAT/DNAT 规则时，本质上是在要求内核：“别把每个数据包当成陌生人，请为每条活跃会话建立一份双方向档案。”这份档案柜就是 **`nf_conntrack`** 子系统。
+你在上一篇写下 `ct state { established, related } accept` 或配置了一条 SNAT/DNAT 规则时，相当于在要求内核：“别把每个数据包当成陌生人，请为每条活跃会话建立一份双方向档案。”这份档案柜就是 **`nf_conntrack`** 子系统。
 
 它在 `PREROUTING` 和 `OUTPUT` 钩子的 **`-200` 优先级** （紧跟 `raw` 之后、早于 `dstnat` 与 `filter`）拦截经过的数据包，在内存哈希表中记录一条 **`struct nf_conn`** 条目，同时保存该连接的 **去程五元组（Original Tuple）** 与 **预期回程五元组（Reply Tuple）** 。
 
@@ -40,7 +40,7 @@ stateDiagram-v2
 理解这条状态机后，现场排障中两条极易踩中的反直觉事实立刻透明：
 
 1. **没有状态规则时，内核按需休眠** ：现代 Linux 6.x 采用惰性注册。若主机未配 NAT 且无 `ct` 规则， **`conntrack -C` 恒为 `0`** （甚至 `nf_conntrack_max` 不存在），绝不能直接等同于“表空且健康”。
-2. **高速无状态流可用 `notrack` 绕开跟踪** ：百万 QPS 级内部 DNS 或 BGP 可在 `raw`（`-300`）打 `notrack` 进入 `untracked` 省槽位。但铁律是： **凡需做 NAT 的流量绝不能 `notrack`** 。
+2. **高速无状态流可用 `notrack` 绕开跟踪** ：百万 QPS 级内部 DNS 或 BGP 可在 `raw`（`-300`）打 `notrack` 进入 `untracked` 省槽位。但硬约束是： **凡需做 NAT 的流量绝不能 `notrack`** 。
 
 ---
 
@@ -153,7 +153,7 @@ net.netfilter.nf_conntrack_count = 65536
 net.netfilter.nf_conntrack_max = 65536
 net.netfilter.nf_conntrack_buckets = 16384
 
-# conntrack -S 摘录（展示 CPU 0 与 CPU 1）
+# conntrack -S 摘录（展示 CPU 0 与 CPU 1；现代内核已取消热路径 insert 自增以减开销，insert=0 属正常）
 cpu=0   found=4120840 invalid=128 insert=0 insert_failed=94 drop=412 early_drop=318 search_restart=18240
 cpu=1   found=3985120 invalid=104 insert=0 insert_failed=87 drop=389 early_drop=295 search_restart=16910
 
@@ -190,7 +190,7 @@ EOF
 > [!tip] 扩容之前先用 `conntrack -L` 抓“占表大户”
 > 百万级表项时全量跑 `conntrack -L` 有一定锁开销，应优先加协议过滤（如 `-p udp`）摸清究竟是 `TIME_WAIT` 短连接、单向 `UNREPLIED` 扫描还是正常长连接；若源头是扫描洪峰，单扩上限只会越吃越多内存。
 
-在动任何表项上限或超时参数之前，先牢记三条现场止损红线，避免把偶发丢包扩大成全机断流：
+---
 
 > [!warning] 第一反应不要做什么
 > - **不要在生产网关或有状态防火墙上执行 `conntrack -F` 清空表项** ：这会瞬间抹除所有存量连接的跟踪与 NAT 映射，导致线上所有活跃 TCP 会话立刻失联并被 `ct state invalid` 丢弃。
@@ -209,5 +209,5 @@ EOF
 > [!info]- 参考资料
 > - **Linux 6.8 `nf_conntrack` 参数与超时** ：[Netfilter Conntrack Sysctl](https://docs.kernel.org/6.8/networking/nf_conntrack-sysctl.html)
 > - **连接跟踪统计与命令行手册** ：[conntrack(8) — Ubuntu 24.04](https://manpages.ubuntu.com/manpages/noble/en/man8/conntrack.8.html)
-> - **`nftables` NAT 规范** ：[NAT — nftables wiki](https://wiki.nftables.org/wiki-nftables/index.php/Performing_Network_Address_Translation_(NAT))
+> - **`nftables` NAT 规范** ：[NAT — nftables wiki](https://wiki.nftables.org/wiki-nftables/index.php/Performing_Network_Address_Translation_%28NAT%29)
 > - **内核 `/proc` 接口说明** ：[proc(5) — Linux manual page](https://man7.org/linux/man-pages/man5/proc.5.html)

@@ -31,17 +31,21 @@ Linux 因此将职责拆分给 **五段单向交接** ：懂硬件与 FAT 分区
 ![Linux 启动五段控制权交接与排障落点图，从 UEFI 固件经 GRUB2、内核与 initramfs、switch_root 切根到 PID 1 systemd 目标树，标注每段卡住现象与观测入口](images/fig-02-01-01-linux-boot-chain.png)
 *图 02-01-01：Linux 启动五段控制权交接——控制权全程单向传递，上游阶段故障不会落盘系统日志，须按屏幕现象切入对应观测入口。*
 
-| 启动阶段 | 当前执行主体 | 交接凭据 | 卡住时的典型现象 | 唯一有效观测入口 |
+| 启动阶段 | 当前执行主体 | 交接凭据 | 卡住时的典型现象 | 首选观测入口 |
 | --- | --- | --- | --- | --- |
 | **① 固件层** | UEFI 固件（或 BIOS） | NVRAM 启动项与 ESP 路径 | 黑屏、`No bootable device` | 物理屏、BMC / IPMI 带外台 |
 | **② 引导加载器** | `shimx64.efi` → `grubx64.efi` | `grub.cfg` 或 BLS 条目 | `grub>`、`grub rescue>` | GRUB 交互终端（`ls`、`set`） |
-| **③ 内核与临时根** | `vmlinuz` 与 `initramfs` `/init` | `root=` 与卷/加密参数 | `Initramfs unpacking failed`、`(initramfs)` | `initramfs` Shell、串口屏 |
-| **④ 切根交接** | `switch_root` 挂真根移交 | 真实根上的 `/sbin/init` | `VFS: Unable to mount root fs` | 串口 / 控制台早期输出 |
+| **③ 内核与临时根** | `vmlinuz` 与 `initramfs` `/init`（按 `root=UUID` 挂真根） | `root=` 与卷/加密参数 | `Initramfs unpacking failed`、`(initramfs)` | `initramfs` Shell、串口屏 |
+| **④ 切根交接** | `switch_root` 切根并移交 PID 1 | 真实根上的 `/sbin/init` | `switch_root` 失败、`No working init found` | 串口 / 控制台早期输出 |
 | **⑤ 服务管理器** | `systemd`（PID 1） | `/etc/fstab` 与 `default.target` | `emergency.target`、90s 等待 | `journalctl`、`systemd-analyze` |
+
+注意第 ③ 段与第 ④ 段的职责边界：按 `root=UUID` 寻盘并挂载真实根由第 ③ 段 `initramfs` 内的 `/init` 完成，找不到根盘时会落入 `(initramfs)` 提示符。
+
+仅在缺失或未加载 `initramfs` 时，内核尝试直接挂载根分区失败才会报 `Kernel panic - not syncing: VFS: Unable to mount root fs` ；第 ④ 段 `switch_root` 则负责原子切根、释放临时根内存并拉起真实根上的 `/sbin/init` 。
 
 整条链最关键的工程约束是 **单向不可回退** ：运行态执行的 `efibootmgr`、`grub-install` 或 `update-initramfs` 只改写下次启动要读的文件，对当前内核毫无影响。
 
-因此 **引导类变更无法在运行态闭环验收** ，结果必经重启验证。动刀前保留至少两套可用内核（`ls -1 /boot/vmlinuz-*`）并确认带外控制台可达，是启动维护底线。
+因此 **引导类变更无法在运行态完成验收** ，结果必经重启验证。动刀前保留至少两套可用内核（`ls -1 /boot/vmlinuz-*`）并确认带外控制台可达，是启动维护底线。
 
 ---
 
@@ -51,7 +55,7 @@ Linux 因此将职责拆分给 **五段单向交接** ：懂硬件与 FAT 分区
 
 现代主机主流采用 **UEFI（统一可扩展固件接口）** 。区别于 legacy BIOS 读取 MBR 首扇区引导代码，UEFI 原生识别 GPT 分区表与 FAT32 格式的 **ESP（EFI System Partition，挂载于 `/boot/efi`）** 。
 
-UEFI 排障核心在于分清 **“指针 + 实体”** ：主板 NVRAM 启动项是指针，ESP 内的 `.efi` 文件是实体。
+UEFI 排障的关键是分清 **“指针 + 实体”** ：主板 NVRAM 启动项是指针，ESP 内的 `.efi` 文件是实体。
 
 - 正常引导时，固件按 NVRAM `BootOrder` 加载 ESP 内 `\EFI\ubuntu\shimx64.efi`，再校验并移交 `grubx64.efi`。
 - 若换盘导致 NVRAM 指针丢失，UEFI 会尝试回退路径 `\EFI\BOOT\BOOTX64.EFI`；若指针在而 ESP 被误格式化，现象同样是 `No bootable device`。
@@ -138,7 +142,7 @@ usr/lib/modules/6.8.0-49-generic/kernel/drivers/md/dm-mod.ko.zst
 
 ### 2. 换盘或迁移缺驱动卡在 `(initramfs)` 的三步定界
 
-节点重启报 `Gave up waiting for root file system device` 并落入 `(initramfs)` 时，立即运行三条只读探针定界：
+节点在第 ③ 段重启报 `Gave up waiting for root file system device` 并落入 `(initramfs)` 时，立即运行三条只读探针定界：
 
 ```bash
 # 在 (initramfs) 提示符下对照“内核在找谁”与“此刻看得见谁”
@@ -161,7 +165,7 @@ blkid                                   # 核对所有已枚举块设备及其�
 ---
 
 > [!summary] 本篇骨架结论
-> 1. Linux 启动按“UEFI 固件 → GRUB2 → `vmlinuz` + `initramfs` → `switch_root` → PID 1”五段单向交接，先看提示符定段，再选该段唯一观测入口。
+> 1. Linux 启动按“UEFI 固件 → GRUB2 → `vmlinuz` + `initramfs` → `switch_root` → PID 1”五段单向交接，先看提示符定段，再切入该段首选观测入口。
 > 2. `initramfs` 解包为内存临时根打破挂根驱动死锁；改变挂根存储栈须重建 `initramfs` 并经重启验收。
 
 当 `switch_root` 拉起 `/sbin/init` 后，控制权正式移交用户态。PID 1 为何连 root 的 `kill -9` 都免疫？开机慢怎样拆解耗时？一条写坏的 `fstab` 又如何把整机拖入紧急模式？下一篇 [从内核初始化到 PID 1 与目标状态](02_从内核初始化到PID%201与目标状态.md) 继续拆解启动后半程。

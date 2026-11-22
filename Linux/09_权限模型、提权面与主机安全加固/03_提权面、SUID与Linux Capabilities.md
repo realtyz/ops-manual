@@ -9,7 +9,7 @@ created: 2026-11-22
 updated: 2026-11-22
 ---
 
-# 提权面、SUID与Linux Capabilities
+# 提权面、SUID 与 Linux Capabilities
 
 如果一台 Linux 主机只有“普通用户毫无特权”和“`root` 拥有一切”两档开关，运维很快就会陷入两难：一个 Web 网关只想绑 `443` 端口，或者巡检工具只想发 ICMP 探针，难道就必须把整个服务跑成 `root`？
 
@@ -108,7 +108,7 @@ flowchart LR
 
 通过 `setcap cap_net_bind_service=+ep <elf>` 可将能力写入 `security.capability` 扩展属性（`p`=Permitted、`e`=Effective）。
 
-它与 SUID 受完全相同的拦截（脚本无效、`nosuid`/`no_new_privs` 失效）。带能力的二进制必须属 `root` 且不可写，备份时须带 `--xattrs` / `-X` 防丢失。
+它与 SUID 受完全相同的拦截（脚本无效、`nosuid`/`no_new_privs` 失效）。带能力的二进制必须属 `root` 且非 root 不可写（`0755`），备份时须带 `--xattrs` / `-X` 防丢失。
 
 > [!tip] 警惕“假最小特权”：`CAP_SYS_ADMIN` 几乎等于完整 root
 > `CAP_SYS_ADMIN` 涵盖挂载、命名空间与大量内核接口，拿到它几乎等同完整 root；`CAP_DAC_OVERRIDE`、`CAP_SYS_PTRACE` 与 `CAP_SYS_MODULE` 同样可直接提权。最小特权只有收敛到具体窄能力（如 `CAP_NET_BIND_SERVICE`）才有效。
@@ -133,7 +133,7 @@ flowchart LR
 find / -xdev -type f -perm /6000 2>/dev/null | sort > /tmp/suid-now.txt
 getcap -r / 2>/dev/null | sort > /tmp/caps-now.txt
 diff -u /var/backups/baseline/suid-base.txt /tmp/suid-now.txt
-dpkg -S /usr/bin/ping                  # Ubuntu 按 basename 查，RHEL 9 用 rpm -qf
+dpkg -S '*/ping'                       # Ubuntu 按 basename 查（适配 /usr 合并），RHEL 9 用 rpm -qf
 
 # 2. 核验 sudoers 语法与 ops 最终生效授权
 sudo visudo -c && sudo -l -U ops
@@ -171,18 +171,18 @@ CapAmb:	0000000000000400
 > - **不要给 `#!` 脚本设 SUID/`setcap`，也不要先 `chmod 4755` 后 `chown`** ：前者无效，后者清零 SUID。
 > - **不要批 `NOPASSWD: ALL` 或 `vim`/`docker` 免密** ：等同无门槛交出完整 root。
 
-梳理完提权面与 Capabilities 模型后，本篇核心收束如下。
+---
 
 > [!summary] 本篇骨架结论
 > 1. 提权面涵盖 SUID/SGID、文件能力、`sudoers`、root 可写执行链与密钥入口；巡检核心是 **清单 diff + 包反查** ，“多一个”远比“有多少个”重要。
 > 2. SUID 与文件能力仅对 ELF 生效，遇脚本、`nosuid`、`no_new_privs` 或 `ptrace` 静默忽略；`sudoers` 须经 `visudo` 校验并锁死精确参数。
 > 3. Capabilities 用 `CapPrm`/`CapEff`/`CapInh`/`CapBnd`/`CapAmb` 五组掩码拆解 root 特权；非 root 服务应首选反向代理/Socket 激活或 systemd 能力属性，彻底告别全量 root。
 
-即便进程已降权且零能力，应用漏洞仍可借合法身份横跳敏感文件。如何叠加强制护栏与可追溯审计？下一篇 [强制访问控制MAC、沙箱与审计留痕](04_强制访问控制MAC、沙箱与审计留痕.md) 我们补齐主机安全的最后一块拼图。
+即便进程已降权且零能力，应用漏洞仍可借合法身份横跳敏感文件。如何叠加强制护栏与可追溯审计？下一篇 [强制访问控制 MAC、沙箱与审计留痕](04_强制访问控制MAC、沙箱与审计留痕.md) 我们补齐主机安全的最后一块拼图。
 
 > [!info]- 参考资料
 > - **Linux Capabilities 五组集合与能力清单** ：[capabilities(7) — Linux manual page](https://man7.org/linux/man-pages/man7/capabilities.7.html)
 > - **`execve()` 对 SUID/SGID、`#!` 脚本与 `no_new_privs` 的语义** ：[execve(2) — Linux manual page](https://man7.org/linux/man-pages/man2/execve.2.html)
 > - **文件能力查询与设置手册** ：[getcap(8)](https://man7.org/linux/man-pages/man8/getcap.8.html) · [setcap(8) — Linux manual page](https://man7.org/linux/man-pages/man8/setcap.8.html)
 > - **进程状态文件 `Uid`/`Cap*`/`NoNewPrivs` 字段定义** ：[proc_pid_status(5) — Linux manual page](https://man7.org/linux/man-pages/man5/proc_pid_status.5.html)
-> - **`sudoers` 语法规则与 `visudo` 锁机制** ：[sudoers(5)](https://www.sudo.ws/docs/man/sudoers.man.html) · [visudo(8) — Sudo Official Manual](https://www.sudo.ws/docs/man/visudo.man.html)
+> - **`sudoers` 语法规则与 `visudo` 锁机制** ：[sudoers(5)](https://www.sudo.ws/docs/man/sudoers.man/) · [visudo(8) — Sudo Official Manual](https://www.sudo.ws/docs/man/visudo.man/)

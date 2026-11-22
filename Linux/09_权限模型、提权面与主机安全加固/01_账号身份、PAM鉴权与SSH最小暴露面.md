@@ -9,7 +9,7 @@ created: 2026-11-22
 updated: 2026-11-22
 ---
 
-# 账号身份、PAM鉴权与SSH最小暴露面
+# 账号身份、PAM 鉴权与 SSH 最小暴露面
 
 生产环境里常出现两起让人后背发凉的事故：外包离职后运维跑了 `passwd -l dev01`，看到状态 `L` 就关单，两周后他仍用 SSH 公钥登进跳板机；另一边，运维把 `PermitRootLogin no` 追加到 `sshd_config` 末尾并重载，扫描器次日依然报警 `root` 可登录。
 
@@ -21,7 +21,7 @@ updated: 2026-11-22
 
 用户敲下的是账号名，但 Linux 内核在每次系统调用里只认 **32 位整数 UID/GID** 。名字仅用于用户态展示，文件 inode 里存的同样是数值而非字符串。
 
-由此推出账号巡检第一铁律： **只要某个账号的 UID 是 `0`，无论叫 `root`、`admin` 还是 `ops`，在内核眼里它就是完整超级用户。**
+由此推出账号巡检的第一判据： **只要某个账号的 UID 是 `0`，无论叫 `root`、`admin` 还是 `ops`，在内核眼里它就是完整超级用户。**
 
 ### 1. 进程携带的四组身份与补充组
 
@@ -63,7 +63,7 @@ updated: 2026-11-22
 回到开篇离职事故： **`passwd -l` 只是在密码哈希前加一个 `!`** ，仅使“密码比对”失效；只要第 8 字段未过期且留着公钥，私钥持有者照样畅通无阻。
 
 > [!tip] 规范离职停用是“五步组合动作”，不是一条 `passwd -l`
-> 1. 设账号过期并锁密码：`usermod -e 1 -L <user>`（或 `chage -E 0 <user>`），封死 PAM `account` 栈；
+> 1. 设账号过期并锁密码：`usermod -e 1 -L <user>`（或 `chage -E 1 <user>`），封死 PAM `account` 栈；
 > 2. 清理或归档 `~<user>/.ssh/authorized_keys` 与受管密钥；
 > 3. 撤销 `/etc/sudoers.d/` 授权与高危附加组；
 > 4. 终止已有活跃会话（`who` / `loginctl terminate-user <user>`）；
@@ -119,7 +119,7 @@ SSH 最小暴露面加固口诀只有八个字： **关密码、禁 root、限�
 自动化备份账号的 `~/.ssh/authorized_keys` 还可按单把私钥限权：
 
 ```text
-restrict,from="10.20.0.50/32",command="/usr/local/bin/pull-backup" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... backup@bastion
+restrict,from="10.20.0.11/32",command="/usr/local/bin/pull-backup" ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... ops@app-node-02
 ```
 
 其中 `restrict` 禁用转发与伪终端，`from=` 锁死来源网段，`command=` 强制仅执行指定备份脚本。
@@ -155,7 +155,7 @@ MaxAuthTries 3
 AllowGroups ssh-ops
 EOF
 sudo sshd -t                           # 非 0 绝不 reload！
-sudo sshd -T -C user=ops,addr=10.20.0.50,host=bastion \
+sudo sshd -T -C user=ops,addr=10.20.0.11,host=app-node-02 \
   | grep -E '^(permitrootlogin|passwordauthentication|kbdinteractiveauthentication|maxauthtries|allowgroups) '
 sudo systemctl reload ssh              # Ubuntu 为 ssh，RHEL 9 为 sshd；新开终端登通再关原窗口
 ```
@@ -187,7 +187,7 @@ allowgroups ssh-ops
 > - **不要用 `usermod -G` 追加组** ：漏掉 `-a` 会清空原有全部补充组。
 > - **不要在 RHEL 9 上手改 `/etc/pam.d/system-auth`** ：会被 `authselect` 覆盖，且错序将瘫痪全机登录。
 
-确认账号、PAM 引用链与 SSH 均以生效态验收闭环后，本篇核心收束如下。
+---
 
 > [!summary] 本篇骨架结论
 > 1. Linux 内核按 32 位数值身份（`ruid`/`euid`/`suid`/`fsuid` 与补充组）判权，任何 UID `0` 账号都是完整 root；核查账号须用走 NSS 的 `getent`。

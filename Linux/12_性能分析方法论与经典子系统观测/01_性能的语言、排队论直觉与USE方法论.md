@@ -118,7 +118,7 @@ USE 扫表能否抓到现行，高度依赖 **时间窗口** 与 **观察焦距*
 
 ---
 
-## 四、现场实证：60 秒黄金只读首诊命令包
+## 四、现场实证：60 秒关键只读首诊命令包
 
 在参考节点 `app-node-01`（8 vCPU / 32 GiB / `nvme0n1` + `nvme1n1` / `eth0`）收到性能告警时，按以下只读命令组在 60 秒内一次性采齐四层全貌，既不惊动业务，又能避免反复登机错过现场：
 
@@ -140,9 +140,10 @@ head -n 5 /proc/pressure/cpu /proc/pressure/memory /proc/pressure/io
 # 5. 块设备延迟与队列深度（-y 跳过开机均值，-xz 仅看活跃设备扩展指标）
 iostat -xzy 1 2
 
-# 6. 网络套接字汇总、软中断队列与协议栈增量计数器
+# 6. 网络套接字汇总、软中断队列（纯 bash 解码十六进制，避免 Ubuntu 默认 mawk 无 strtonum）与 5 秒协议栈增量
 ss -s
-awk '{printf "CPU%-2d processed=%d dropped=%d time_squeeze=%d\n", NR-1, strtonum("0x"$1), strtonum("0x"$2), strtonum("0x"$3)}' /proc/net/softnet_stat
+i=0; while read -r p d s _; do printf "CPU%-2d processed=%u dropped=%u time_squeeze=%u\n" "$i" "0x$p" "0x$d" "0x$s"; i=$((i+1)); done < /proc/net/softnet_stat
+nstat -z > /dev/null && sleep 5
 nstat -z | grep -E 'TcpRetransSegs|TcpOutSegs|ListenOverflows|ListenDrops|TCPTimeouts'
 ```
 

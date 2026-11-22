@@ -14,7 +14,7 @@ updated: 2026-11-22
 
 走到这一步，你已经摸清了传统观测工具的集体边界：`wchan` 和 `stack` 极轻却算不出累计阻塞时长，`strace` 明细齐全却能把高并发网关打崩，`ftrace` 原始事件流一旦遇上每秒十万次调度切换，把海量文本搬到用户态聚合本身就是沉重负担。
 
-与此同时，生产排障还有另一半高危盲区： **找到真凶后，却因为一次改了三个参数、没写回滚触发条件，或干脆“重启好了”草草结案，导致下周故障原样复发。**
+除了观测盲区，生产排障还有另一半高危短板： **找到真凶后，却因为一次改了三个参数、没写回滚触发条件，或干脆“重启好了”草草结案，导致下周故障原样复发。**
 
 这一篇完成全章最后两块拼图：从运维视角讲透 **eBPF / BTF 观测体系** 如何安全低开销补齐盲区，再收束为严谨可验收的 **生产止损四步闭环** 。
 
@@ -27,7 +27,7 @@ updated: 2026-11-22
 用一句生活直觉理解它与传统追踪工具的本质差别：传统 `ftrace` 或 `perf script` 像把每笔超市小票原封不动快递回总部慢慢算账，高并发时物流先爆；而 eBPF 是 **直接派一位经过严格安检的会计驻扎在内核收银台旁，事件一发生就地记进直方图账本（BPF Map），用户态每秒只需取走几十字节的汇总结果。**
 
 ```mermaid
-flowchart LR
+flowchart TD
   accDescr: eBPF 与 BTF 观测体系的核心执行链路：现成诊断工具通过 bpf 系统调用加载字节码，经内核校验器静态安全检查与 BTF/CO-RE 字段偏移重定位后，由 JIT 编译为本地机器码挂载至 Tracepoint 或 kprobe，在内核态直接聚合进 BPF Map，用户态仅低频读取汇总直方图。
   A["现成 eBPF 工具"] --> B["bpf(2) 加载字节码"]
   B --> C["eBPF 校验器安全检查"]
@@ -89,16 +89,16 @@ sudo timeout 10 tcpretrans-bpfcc                                        # 限时
 
 ## 三、生产止损四步闭环：把“找到原因”变成“可靠恢复”
 
-找到根因只是上半场。从“决定动手”到“指标验收通过、下个月不再复发”，一线运维必须稳稳走完 **四步生产止损闭环** ：
+找到根因只是上半场。从“决定动手”到“指标验收通过、下个月不再复发”，一线运维必须稳稳走完以下四个步骤：
 
 ```mermaid
 flowchart LR
-  accDescr: 生产止损四步闭环流图：第一步先定性影响面并写定验收指标与留存易失证据，第二步按影响面由小到大做小步单变量止损并预设回滚触发条件，第三步用配置、内核与业务三层同口径数值验收，第四步沉淀六段式无责复盘报告与可检查改进项。
+  accDescr: 生产止损四步流程图：第一步先定性影响面并写定验收指标与留存易失证据，第二步按影响面由小到大做小步单变量止损并预设回滚触发条件，第三步用配置、内核与业务三层同口径数值验收，第四步沉淀六段式无责复盘报告与可检查改进项。
   A["1. 先定性与定验收"] --> B["2. 小步单变量止损"]
   B --> C["3. 三层数值前后验收"]
   C --> D["4. 六段复盘与留证"]
 ```
-*图 13-04-02：生产止损四步闭环——没有验收标准的动作只是碰运气，没有机制改进的恢复终将复发。*
+*图 13-04-02：生产止损四步流程——没有验收标准的动作只是碰运气，没有机制改进的恢复终将复发。*
 
 ### 第一步：先定性、先留证、先写验收标准
 
@@ -141,7 +141,7 @@ flowchart LR
 
 事故恢复后，用精炼的 **六段结构** 固化复盘报告： **① 带时间戳的客观时间线（事实与推测分离） → ② 量化影响面 → ③ 跨层客观证据链 → ④ 可修改的机制根因 → ⑤ 止损动作与三层验收结果 → ⑥ 带负责人、期限与验收方式的长期改进项。**
 
-复盘里守住两条铁律： **“磁盘慢了”是现象不是根因，“人为失误”是症状不是根因** ——真正能改的是“无 IO 限速的夜间备份在业务期压满 `blk-mq` 队列”和“缺少 `io.max` 约束与单核饱和告警防线”。把这次靠人工下钻才抓到的盲区回填到监控规则与主机基线卡里，才算真正闭合。
+复盘里守住两条底线： **“磁盘慢了”是现象不是根因，“人为失误”是症状不是根因** ——真正能改的是“无 IO 限速的夜间备份在业务期压满 `blk-mq` 队列”和“缺少 `io.max` 约束与单核饱和告警防线”。把这次靠人工下钻才抓到的盲区回填到监控规则与主机基线卡里，才算真正闭合。
 
 > [!warning] 第一反应不要做什么
 > - **不要在内存已吃紧的故障机上启动老版本需要现场编译的 Python BCC 工具** ：LLVM 瞬时内存尖刺可能直接把主机推向 OOM。
@@ -154,11 +154,11 @@ flowchart LR
 > 1. **eBPF + BTF** 借 **校验器** 、 **CO-RE** 与 **BPF Map 内核聚合** ，用现成工具（`offcputime`/`runqlat`/`biolatency`/`tcpretrans`）补齐 off-CPU 与丢包盲区；严守权限、频次与内存红线。
 > 2. **生产止损四步闭环** 遵循“定性与定验收 → 小步单变量止损 → 配置/内核/业务三层验收 → 六段复盘留证”，彻底杜绝无验收重启。
 
-全章单机深度排障兵器谱已全部配齐。最后一篇 [热点与阻塞深度定位的综合检验](99_热点与阻塞深度定位的综合检验.md) 将抛出 3 套脱敏现场，检验你的无实机拆局与收尾能力。
+全章单机深度排障工具链已全部配齐。最后一篇 [热点与阻塞深度定位的综合检验](99_热点与阻塞深度定位的综合检验.md) 将抛出 3 套脱敏现场，检验你的无实机拆局与收尾能力。
 
 > [!info]- 参考资料
 > - **Linux 6.8 BPF 子系统、校验器与 BTF 官方文档** ：[Linux Kernel 6.8 — BPF Documentation](https://docs.kernel.org/6.8/bpf/index.html) · [BPF Verifier](https://docs.kernel.org/6.8/bpf/verifier.html) · [BPF Type Format (BTF)](https://docs.kernel.org/6.8/bpf/btf.html)
 > - **`bpf(2)` 系统调用与能力位手册** ：[bpf(2)](https://man7.org/linux/man-pages/man2/bpf.2.html) · [capabilities(7)](https://man7.org/linux/man-pages/man7/capabilities.7.html)
 > - **现成 eBPF 诊断工具生态（BCC 与 CO-RE `libbpf-tools`）** ：[IOVisor BCC (GitHub)](https://github.com/iovisor/bcc) · [Brendan Gregg — Linux eBPF Tracing Tools](https://www.brendangregg.com/ebpf.html)
 > - **systemd 资源限额与 cgroup v2 验收依据** ：[Linux Kernel 6.8 — Control Group v2](https://docs.kernel.org/6.8/admin-guide/cgroup-v2.html) · [systemd.resource-control(5)](https://www.freedesktop.org/software/systemd/man/latest/systemd.resource-control.html)
-> - **无责复盘与事故闭环工程实践** ：[Google SRE Book — Postmortem Culture](https://sre.google/sre-book/postmortem-culture/)
+> - **无责复盘与事故复原工程实践** ：[Google SRE Book — Postmortem Culture](https://sre.google/sre-book/postmortem-culture/)

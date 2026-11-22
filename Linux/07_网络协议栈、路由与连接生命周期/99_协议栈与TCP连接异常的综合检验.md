@@ -98,8 +98,8 @@ TcpExtTCPSynRetrans             +214
 
 ```text
 # Stream A（大文件备份流，持续满载写入）
-ESTAB 0 4194304 10.20.0.10:51204 10.80.0.20:9000 users:(("backup-sync",pid=4102,fd=9))
-	 cubic wscale:7,7 rto:242 rtt:40.2/0.3 mss:1448 pmtu:1500
+ESTAB 0 4718592 10.20.0.10:51204 10.80.0.20:9000 users:(("backup-sync",pid=4102,fd=9))
+	 cubic wscale:7,7 rto:242 rtt:40.1/0.3 mss:1448 pmtu:1500
 	 cwnd:3260 segs_out:682140 send 942.0Mbps pacing_rate 1130.4Mbps
 	 delivered:682138 rcv_space:14480 minrtt:40.0 snd_wnd:4718592
 
@@ -107,15 +107,15 @@ ESTAB 0 4194304 10.20.0.10:51204 10.80.0.20:9000 users:(("backup-sync",pid=4102,
 ESTAB 0 0 10.20.0.10:51208 10.80.0.21:9001 users:(("order-sync",pid=4188,fd=14))
 	 cubic wscale:7,7 rto:243 rtt:40.4/0.4 mss:1448 pmtu:1500
 	 cwnd:48 segs_out:18420 send 14.2Mbps pacing_rate 28.4Mbps
-	 delivered:18420 app_limited minrtt:40.1 snd_wnd:6291456
+	 delivered:18420 app_limited minrtt:40.1 snd_wnd:4718592
 ```
 
 **证据 2：双端内核缓冲配置、60 秒重传计数与 MTU 核验**
 
 ```text
 # app-node-01（发送端）与对端（接收端）一致的 sysctl 配置：
-net.ipv4.tcp_wmem = 4096	16384	4194304        # max = 4 MiB
-net.ipv4.tcp_rmem = 4096	131072	6291456        # max = 6 MiB（可用窗口约 4.5 MiB）
+net.ipv4.tcp_wmem = 4096	16384	6291456        # max = 6 MiB
+net.ipv4.tcp_rmem = 4096	131072	6291456        # max = 6 MiB（扣除元开销后可用窗口约 4.5 MiB）
 net.core.wmem_max = 212992
 net.core.rmem_max = 212992
 net.ipv4.tcp_window_scaling = 1
@@ -134,11 +134,11 @@ TcpOutSegs: +712000    TcpRetransSegs: +1    # 重传率约 0.00014%，几乎零
 > [!example]- 参考推理
 > **1. `Stream A` 是典型的长肥管道（BDP）窗口受限**
 > - 计算专线 BDP： $BDP = (10 \times 10^9\text{ bit/s} \div 8) \times 0.04\text{ s} = 50\text{ MB} \approx 47.7\text{ MiB}$ 。
-> - `Stream A` 的 `Send-Q` 顶满 `4 MiB`（`4194304 B`），对端通告窗口 `snd_wnd` 顶在约 `4.5 MiB`（`4718592 B`），且重传率仅 `0.00014%`、`ping -M do -s 1472` 全通，彻底排除丢包与 MTU 黑洞。
+> - `Stream A` 的 `Send-Q` 与对端通告窗口 `snd_wnd` 双双顶在约 `4.5 MiB`（`4718592 B`），且重传率仅 `0.00014%`、`ping -M do -s 1472` 全通，彻底排除丢包与 MTU 黑洞。
 > - 按单流上限公式估算： $4.5\text{ MiB} \times 8 \div 0.04\text{ s} \approx 944\text{ Mb/s}$ ，与实测 `942 Mb/s` 严丝合缝，根因是双端 `tcp_wmem`/`tcp_rmem` 的 `max` 远小于 BDP。
 >
 > **2. `Stream B` 不是网络或窗口瓶颈，而是发送端应用自己没喂满**
-> - `Stream B` 的 `ss -ti` 明确挂着 **`app_limited`** 标志，且发送队列 `Send-Q = 0`、对端通告窗口 `snd_wnd` 高达 `6 MiB` 完全空余。
+> - `Stream B` 的 `ss -ti` 明确挂着 **`app_limited`** 标志，且发送队列 `Send-Q = 0`、对端通告窗口 `snd_wnd` 达 `4.5 MiB`（`4718592 B`）完全空余。
 > - 这说明内核管道根本没吃饱，瓶颈在 `order-sync` 应用层本身（例如串行同步 RPC、每发一小块就等一次 40 ms 应用层回执，或本地磁盘读速慢）。
 >
 > **3. 两个提议均不对症，应精准分治**
@@ -185,7 +185,7 @@ net.ipv4.conf.all.rp_filter = 1
 net.ipv4.conf.eth1.rp_filter = 0
 
 # 拨测期间 nstat 差值：
-IpInAddrErrors                  +92
+TcpExtIPReversePathFilter       +92
 ```
 
 **证据 2：连接状态分布与进程句柄核查（`app-node-01`）**
@@ -210,14 +210,14 @@ Recv-Q Send-Q Local Address:Port  Peer Address:Port   Process
 
 ### 请你作答
 
-1. 针对 **异常一** ：为什么已经把 `conf.eth1.rp_filter` 设成 `0`，`10.50.0.8` 发往 `eth1` 的包还是被丢进了黑洞（`IpInAddrErrors +92`）？请写出不关闭严格安全校验、彻底根治的策略路由配置思路。
+1. 针对 **异常一** ：为什么已经把 `conf.eth1.rp_filter` 设成 `0`，`10.50.0.8` 发往 `eth1` 的包还是被丢进了黑洞（`TcpExtIPReversePathFilter +92`）？请写出不关闭严格安全校验、标本兼治的策略路由配置思路。
 2. 针对 **异常二** ：同事提议调整 `tcp_fin_timeout = 15` 与 `tcp_tw_reuse = 1` 能不能压低那 `3840` 条 `CLOSE-WAIT`？为什么服务会报 `Too many open files`？
 3. 针对这两起并发异常，列出正确的操作步骤与「第一反应不要做什么」。
 
 > [!example]- 参考推理
 > **1. 异常一是双网卡非对称路由撞上了 `rp_filter` 的 `max(all, iface)` 规则**
 > - 证据显示 `ip rule show` 仅有默认三条规则，没有为 `eth1` 单独配策略路由。`10.50.0.8` 从 `eth1` 入站，但内核反查其回程路由（`ip route get 10.50.0.8`）指向了 `eth0`。
-> - Linux 生效的反向路径校验模式取 $\max(\text{conf.all.rp\_filter},\ \text{conf.eth1.rp\_filter}) = \max(1, 0) = 1$ ，严格模式依然生效，因此入站包在路由层直接被静默丢弃并推高 `IpInAddrErrors`。
+> - 生效校验模式取 $\max(\text{all},\ \text{eth1}) = \max(1, 0) = 1$ ，严格模式照旧生效，入站包在路由层被静默丢弃并推高 `TcpExtIPReversePathFilter`（开 `log_martians = 1` 可在 `dmesg` 见 `martian source`）。
 > - **治本方案（策略路由）** ：为 `eth1` 建自定义路由表 `100`（配默认网关 `10.30.0.1` 与直连路由），加规则 `ip rule add from 10.30.0.10/32 table 100 pref 1000` 并持久化，再用 `ip route get` 验证出口变为 `eth1`。
 >
 > **2. 异常二是 `order-worker` 应用代码泄漏文件描述符，`tcp_fin_timeout` 与 `tcp_tw_reuse` 完全无效**
@@ -225,13 +225,13 @@ Recv-Q Send-Q Local Address:Port  Peer Address:Port   Process
 > - `tcp_fin_timeout` 只管 `FIN_WAIT_2`，`tcp_tw_reuse` 只管 `TIME_WAIT` 出向复用， **没有任何内核参数能帮应用关闭 `CLOSE-WAIT`** 。每条未关闭的 `CLOSE-WAIT` 都死死占着 1 个 fd，导致进程打开句柄涨到 `4088` 逼近 `4096` 上限，最终触发 `Too many open files`。
 >
 > **3. 正确处置顺序与「第一反应不要做什么」**
-> - **处置异常一** ：配置 `eth1` 策略路由表 `100` 与 `ip rule`，确认 `ip route get` 对称回包且 `IpInAddrErrors` 停止增长；若确需临时兜底非对称路由，也应评估宽松模式 `2`（$\max(1, 2)=2$ ）而非盲设 `0`。
+> - **处置异常一** ：配置 `eth1` 策略路由表 `100` 与 `ip rule`，确认 `ip route get` 对称回包且 `TcpExtIPReversePathFilter` 停止增长；若确需临时兜底非对称路由，也应评估宽松模式 `2`（$\max(1, 2)=2$ ）而非盲设 `0`。
 > - **处置异常二** ：留存 `ss -tanp state close-wait` 样本与进程线程栈/连接池指标交开发修复未 `close()` 缺陷（如校验数据库连接池空闲驱逐与异常分支释放逻辑）；必要时在取证完毕后按预案平滑重启止损，不可仅靠调大 `LimitNOFILE=` 掩盖单调泄漏。
 > - **第一反应不要做什么** ：绝对不要为了测试回包直接 `down` 掉管理口 `eth0`（会踢断运维连接与主业务）；不要把 `CLOSE-WAIT` 当内核参数问题瞎调 `tcp_fin_timeout` / `tcp_tw_reuse`；不要未留证就直接重启抹掉句柄泄漏现场。
 
 ---
 
-三套演练把本章的建连双队列、长肥管道 BDP 与 `app_limited` 辨析、策略路由及 `CLOSE_WAIT` 定位完整串联了一遍。下一章将把视野向外延伸到主机防火墙（Netfilter / `nftables`）、`conntrack` 连接跟踪与跨层抓包丢包排障。
+三套演练把本章的建连双队列、长肥管道 BDP 与 `app_limited` 辨析、策略路由及 `CLOSE_WAIT` 定位完整串联了一遍。下一章将视野延伸到主机防火墙（Netfilter / `nftables`）、`conntrack` 连接跟踪与跨层抓包丢包排障，详见 [第 08 章：防火墙、连接跟踪与网络排障](../08_防火墙、连接跟踪与网络排障/00_内容大纲.md)。
 
 > [!info]- 参考资料
 > - **全连接队列、缓冲与 `rp_filter` 内核参数规范** ：[IP Sysctl — Linux Kernel 6.8](https://docs.kernel.org/6.8/networking/ip-sysctl.html)

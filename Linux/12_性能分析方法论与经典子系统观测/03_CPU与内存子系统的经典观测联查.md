@@ -13,7 +13,7 @@ updated: 2026-11-22
 
 # CPU 与内存子系统的经典观测联查
 
-排障现场常有这样一段令人惋惜的对话：有人敲了 `vmstat 1` ，扫了一眼最上面那行 `us=9, id=89, si=0` 就立刻关闭终端，却忘了 **首行速度类数字是自开机以来的历史平均** ；还有人看到内存 `free` 只剩几百 MiB 便急着清理缓存，压根没核对 `MemAvailable` 、回收停顿和 **PSI** 。
+面对业务抖动，很多人敲完 `vmstat 1` 扫一眼顶行 `us=9, id=89, si=0` 就关掉终端，却忘了 **首行速度类数字是自开机以来的历史平均** ；也有人见内存 `free` 只剩几百 MiB 便急着清理缓存，压根没核对 `MemAvailable` 、回收停顿和 **PSI** 。
 
 CPU 与内存是单机最紧密咬合的一对难兄难弟：内存紧缺触发同步直接回收时，会反手推高内核态 CPU（`%sys`）；而运行队列过深叠加 cgroup 配额节流，又会放大锁持有时间。这一篇把两者的经典工具链串成一套严密的联查方法。
 
@@ -52,7 +52,7 @@ flowchart TD
 
 ## 二、`pidstat -u -w` 与 Linux 6.8+ EEVDF 运行队列争抢
 
-确认 CPU 方向嫌疑后，立刻下钻到进程与线程级： **`pidstat -u -w -t 1`** 同时给出用户/内核态耗时与两类上下文切换，直接劈开三条不同病根：
+确认 CPU 方向嫌疑后，立刻下钻到进程与线程级： **`pidstat -h -u -w -t 1`** 同时在同一行给出用户/内核态耗时与两类上下文切换，直接劈开三条不同病根：
 
 1. **计算热点 vs 内核陷入** ：用占比 $\frac{\%\text{system}}{\%\text{usr} + \%\text{system}}$ 初步切分。纯计算密集型任务 `%usr` 占绝对大头（下钻方向是第 13 章 `perf` 火焰图）；若 `%system` 异常偏高，往往源自高频无效系统调用、大量 `futex` 竞争、网络软中断或内存直接回收。
 2. **自愿切换 vs 非自愿切换** ：
@@ -91,7 +91,7 @@ $$
 
 ## 三、内存经典观测联查：把“空间账”与“停顿账”拆开
 
-我们在第 05 章打通了物理内存归属与 OOM，在第 11 章立住了 **PSI** 语义。落到性能观测联查时，只需牢记一条黄金法则： **“内存占得多”完全不等于“内存拖慢了业务”，必须把“还有多少空间”与“是否触发回收停顿”分开核对。**
+我们在第 05 章打通了物理内存归属与 OOM，在第 11 章立住了 **PSI** 语义。落到性能观测联查时，只需守住一条核心原则： **“内存占得多”完全不等于“内存拖慢了业务”，必须把“还有多少空间”与“是否触发回收停顿”分开核对。**
 
 | 观测维度 | 核心命令与接口 | 健康态表现 | 性能瓶颈铁证 |
 | --- | --- | --- | --- |
@@ -119,8 +119,8 @@ $$
 # 1. 连续 4 秒采集整机状态（忽略首行开机均值，关注 r、b、sy、st、si、so）
 vmstat 1 4
 
-# 2. 按线程采样目标服务（假设 api-server PID=2418）的 CPU 与自愿/非自愿切换
-pidstat -u -w -t -p 2418 1 2
+# 2. 按线程采样目标服务（假设 api-server PID=2418；-h 单行合表）的 CPU 与自愿/非自愿切换
+pidstat -h -u -w -t -p 2418 1 2
 
 # 3. 读取 Linux 6.8+ EEVDF 调度视图与 cgroup v2 CPU 节流累计值
 grep -E '^(se\.vruntime|se\.deadline|se\.slice|se\.vlag|nr_.*switches)' /proc/2418/sched
@@ -168,7 +168,7 @@ memory PSI full: avg10=14.20  total 增量=+780000 us（5 秒内全员停顿 780
 理清计算与内存两条经典脉络后，剩下的半壁江山就在存储块设备与网络协议栈。现代 NVMe `blk-mq` 多队列架构下，为什么沿用二十年的 `iostat %util` 频繁给出相反结论？怎么在三十秒内靠计数器干净排除网络层？下一篇 [存储 I/O 与网络瓶颈的经典工具联查](04_存储IO与网络瓶颈的经典工具联查.md) 我们继续向下拆解。
 
 > [!info]- 参考资料
-> - **Linux 6.8 EEVDF 调度器官方文档** ：[Linux Kernel 6.8 — EEVDF Scheduler](https://docs.kernel.org/6.8/scheduler/sched-eevdf.html)
+> - **Linux EEVDF 调度器官方文档** ：[Linux Kernel — EEVDF Scheduler](https://docs.kernel.org/scheduler/sched-eevdf.html)
 > - **Linux 6.8 PSI 压力停顿机制与 `total` 单位规范** ：[Linux Kernel 6.8 — PSI](https://docs.kernel.org/6.8/accounting/psi.html)
 > - **Linux 6.8 内存水位线与页面回收概念** ：[Linux Kernel 6.8 — Memory Management Concepts](https://docs.kernel.org/6.8/admin-guide/mm/concepts.html)
 > - **cgroup v2 CPU 与内存控制器统计口径** ：[Linux Kernel 6.8 — Control Group v2](https://docs.kernel.org/6.8/admin-guide/cgroup-v2.html)

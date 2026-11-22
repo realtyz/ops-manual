@@ -76,20 +76,20 @@ Linux 给出的经典解法叫 **NAPI（New API）** ：平时低负载靠硬中
 
 ## 三、多核分流：RSS 硬件多队列与 RPS 软件分核
 
-当单核 `%soft` 撞上 `100%` 天花板时，单靠调大缓冲区只能推迟丢包，真正治本的是把流量均匀摊到多个 CPU 核心上。Linux 提供了硬件与软件两套主力分流机制。
+当单核 `%soft` 撞上 `100%` 上限时，单靠调大缓冲区只能推迟丢包，真正治本的是把流量均匀摊到多个 CPU 核心上。Linux 提供了硬件与软件两套主力分流机制。
 
 ```mermaid
-flowchart LR
+flowchart TD
   accDescr: 对比 RSS 硬件多队列与 RPS 软件分核的收包路径，RSS 在网卡硬件侧直接哈希分流到多条队列和多个 CPU，RPS 在单队列场景下由首核软件哈希并通过跨核中断分发到目标 CPU。
   subgraph RSS["RSS 硬件多队列（物理多队列网卡首选）"]
-    direction LR
+    direction TB
     N1["物理网卡硬件哈希"] --> Q0["RX 队列 0 与 IRQ 0"]
     N1 --> Q1["RX 队列 1 与 IRQ 1"]
     Q0 --> C0["CPU 0 处理 NAPI 与协议栈"]
     Q1 --> C1["CPU 1 处理 NAPI 与协议栈"]
   end
   subgraph RPS["RPS 软件分核（单队列或虚拟网卡补位）"]
-    direction LR
+    direction TB
     N2["单队列网卡与单一 IRQ"] --> C2["CPU 0 软中断哈希计算"]
     C2 -->|"跨核 IPI 投递至 input_pkt_queue"| C3["CPU 1 执行协议栈"]
     C2 -->|"跨核 IPI 投递至 input_pkt_queue"| C4["CPU 2 执行协议栈"]
@@ -108,7 +108,7 @@ flowchart LR
 在部分老旧网卡、单队列虚拟网卡或受限云实例上，硬件只暴露 1 条 RX 队列（执行 `ethtool -l` 会返回 `Operation not supported` 或通道数固定为 1）。此时硬中断只能落在一个核上，Linux 用 **RPS** 在软件层补位：
 
 - 首个核收到包后，先对报文头做软件哈希，算出目标 CPU，把 `sk_buff` 塞进目标 CPU 的 `backlog` 队列（容量上限由 `net.core.netdev_max_backlog` 控制），再发一次跨核中断（IPI）唤醒目标核继续走协议栈。
-- **RFS** 在 RPS 基础上更进一步：它追踪哪颗 CPU 正在运行调用 `recv()` 的业务线程，尽量把该流的协议栈处理也调度到同一颗核上，从而提高 CPU L1 / L2 缓存命中率，减少跨核缓存行失效。
+- **RFS** 延伸了 RPS 的思路：它追踪哪颗 CPU 正在运行调用 `recv()` 的业务线程，尽量把该流的协议栈处理也调度到同一颗核上，从而提高 CPU L1 / L2 缓存命中率，减少跨核缓存行失效。
 
 > [!tip] 一眼分清网卡 Ring 丢包与软中断队列丢包
 > 生产排障最容易混为一谈的是两个“backlog”：
@@ -156,13 +156,16 @@ TX:              256
 
 ### 2. 解码 `/proc/net/softnet_stat`（十六进制每 CPU 快照）
 
-`/proc/net/softnet_stat` 每一行对应一颗逻辑 CPU，所有列均以 **十六进制** 展示。最关键的是第 1、2、3、10、12 列，用一段只读 `awk` 即可换算成十进制清晰阅读：
+`/proc/net/softnet_stat` 每一行对应一颗逻辑 CPU，所有列均以 **十六进制** 展示。最关键的是第 1、2、3、10、12 列，用 Ubuntu 24.04 自带的 `python3` 即可零依赖换算为十进制阅读（避开默认 `mawk` 不兼容 GNU `awk` 十六进制扩展的问题）：
 
 ```bash
-# 按十进制解析每颗 CPU 的收包总数、软件队列丢包、预算耗尽与 RPS 投递次数
-awk '{printf "CPU%-2d  processed=%-10d dropped=%-6d time_squeeze=%-8d rps=%-8d\n", \
-  strtonum("0x"$12), strtonum("0x"$1), strtonum("0x"$2), strtonum("0x"$3), strtonum("0x"$10)}' \
-  /proc/net/softnet_stat
+# 按十进制解析每颗 CPU 的收包总数、软件队列丢包、预算耗尽与 RPS 投递次数（Ubuntu 24.04 开箱即用）
+python3 -c '
+for i, line in enumerate(open("/proc/net/softnet_stat")):
+    c = [int(x, 16) for x in line.split()]
+    cpu = c[11] if len(c) > 11 else i
+    print(f"CPU{cpu:<2d}  processed={c[0]:<10d} dropped={c[1]:<6d} time_squeeze={c[2]:<8d} rps={c[9]:<8d}")
+'
 ```
 
 典型输出（暴露典型单核倾斜）：
@@ -197,8 +200,6 @@ mpstat -P ALL 1 2
 > - **不要在业务高峰直接敲 `ethtool -G` 或 `ethtool -L`** ：修改 Ring Buffer 大小或硬件通道数会触发网卡驱动重建队列并瞬时断流，必须提前评估并排维护窗口。
 > - **不要照搬别的机型的 `ethtool -S` 告警字段** ：`ethtool -S` 输出的是网卡驱动私有计数器，换硬件型号或驱动版本后字段名会完全变化；跨机型通用告警应锚定 `ip -s link` 与 `/proc/net/softnet_stat`。
 > - **不要看到网卡丢包就盲目调大 `net.core.netdev_max_backlog`** ：在纯 NAPI + RSS 路径下，该参数几乎不介入收包；先分清丢包在硬件 Ring、软中断预算还是软件队列，再动对应载体。
-
-理清网卡到协议栈入口的数据接力后，所有计数归属与多核分流脉络都已透明。下面总结本篇的核心骨架，随后进入主机内部的三层与二层寻址世界。
 
 ---
 

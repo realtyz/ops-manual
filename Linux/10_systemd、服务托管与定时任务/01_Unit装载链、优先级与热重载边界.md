@@ -11,7 +11,7 @@ updated: 2026-11-21
 
 # Unit 装载链、优先级与热重载边界
 
-变更窗口里常会出现这样一幕：值班同事在 drop-in 里改好了环境变量，顺手执行 `systemctl restart api-server.service`，业务行为却纹丝不动；另一边，有人把启动限流参数写进了 `[Service]` 小节，`systemd-analyze verify` 退出码返回 `0`，上线后服务崩溃循环却完全没有被拦住。
+改完 drop-in 里的环境变量、敲完 `systemctl restart api-server.service`，业务行为却纹丝不动；把启动限流参数写进 `[Service]` 小节、`systemd-analyze verify` 退出码返回 `0`，上线后崩溃循环却完全没被拦住——这两类令人抓狂的“改了却没生效”，其实都栽在同一套状态分层上。
 
 这类“明明改了文件却像没改”的困惑，根源几乎都出在同一处： **编辑的磁盘文件、PID 1 内存里的配置视图、以及运行中进程的真实属性，是三份彼此独立的状态。** 把这条装载与刷新链路看透，才能不再靠反复重启碰运气。
 
@@ -28,9 +28,9 @@ updated: 2026-11-21
 3. **进程运行层（`/proc/<MainPID>`）** ：manager 在 `fork`/`execve` 拉起进程时，把环境变量、资源上限、身份凭证与沙箱挂载一次性注入新进程。
 
 ![systemd Unit 装载优先级、配置生效链路与启动就绪判定对照图](images/fig-10-01-01-systemd-unit-lifecycle.png)
-*图 10-01-01：Unit 装载与生效主线——同名文件按目录优先级取最高一份，drop-in 按字典序叠加，经 `daemon-reload` 进入 PID 1 内存，再由 `restart` 落入进程并按 `Type=` 判定就绪。*
+*图 10-01-01：Unit 装载与生效主线——同名文件按目录优先级取最高一份，drop-in 按字典序叠加，经 `daemon-reload` 进入 PID 1 内存，再由 `restart` 拉起新进程（按 `Type=simple` 或 `Type=notify` 判定就绪），而 `reload` 不换 PID、仅触发 `ExecReload=`。*
 
-抓住这三层分工，很多反直觉现象会瞬间清晰： **只改文件不刷新，PID 1 仍是旧认知；只做 `daemon-reload` 不重启，PID 1 变了但旧进程的 `/proc/<MainPID>/environ` 与句柄上限依然停留在启动那一刻。**
+抓住这三层分工，很多反直觉现象会瞬间清晰： **只改文件不刷新，PID 1 仍是旧认知；只做 `daemon-reload` 不重启，PID 1 变了但旧进程的 `/proc/<MainPID>/environ` 与句柄上限依然停留在启动那一刻；至于 `reload` 则只调用 `ExecReload=` 做应用内热加载，并不会重新注入启动期属性。**
 
 ---
 
@@ -46,7 +46,7 @@ updated: 2026-11-21
 | **次之** | `/run/systemd/system/` | 运行期临时配置与 generator 产物，重启清空 | 适合临时测试（`edit --runtime`）， **无法覆盖 `/etc`** |
 | **最低** | `/usr/lib/systemd/system/` | 发行版软件包的原始 Unit | **严禁直接编辑** ，升级会无声覆盖改动 |
 
-这里有一条最容易违背直觉的铁律： **同名主 Unit 文件之间只做整份覆盖，绝不做内容合并。** 只要 `/etc/systemd/system/` 下存在同名文件，`/usr/lib/systemd/system/` 里的原文件就会整份失效。
+这里有一条最容易违背直觉的规则： **同名主 Unit 文件之间只做整份覆盖，绝不做内容合并。** 只要 `/etc/systemd/system/` 下存在同名文件，`/usr/lib/systemd/system/` 里的原文件就会整份失效。
 
 `systemctl mask <unit>` 正是利用了这条规则：它在 `/etc/systemd/system/` 下创建一条指向 `/dev/null` 的同名软链，把底层发行版 Unit 彻底挡住，使其既无法手动 `start`，也不能被依赖或触发器拉起。相对地，`disable` 只是删除 `[Install]` 生成的自启软链，服务仍可被手动或依赖启动。
 
@@ -93,7 +93,7 @@ Environment=APP_ENV=prod
 
 严格依据 `man 1 systemctl` 官方手册， **`daemon-reexec` 会先序列化 manager 当前运行态，原地重新执行 PID 1 二进制，再反序列化恢复状态并重新加载全部 Unit 文件。**
 
-它本质上等价于一次 **更重型的 `daemon-reload`** ，主要用于升级 `systemd` 自身软件包后让 PID 1 切换到新二进制，或极少数调试场景；执行期间 systemd 托管的监听套接字保持可达。
+它相当于一次 **更重型的 `daemon-reload`** ，主要用于升级 `systemd` 自身软件包后让 PID 1 切换到新二进制，或极少数调试场景；执行期间 systemd 托管的监听套接字保持可达。
 
 日常修改 Unit 后只需执行 `daemon-reload` 即可。两者有一个共同边界：都只更新 PID 1 内存态，不会重启已经在运行的业务进程。
 
@@ -124,7 +124,7 @@ Unit 文件错误分为两档，排查代价天差地别：
 因此 `ExecStart=` 里直接写 `date +%T` 会把 `%T` 静默展开为 `/tmp`。字面 `%` 必须双写为 `%%`，字面 `$` 必须双写为 `$$`。
 
 > [!tip] `verify` 的唯一正确用法：看输出，不看 `$?`
-> 规范的 Unit 或 drop-in 执行 `systemd-analyze verify` 时应当 **完全沉默** ；只要打印了任何 `ignoring` 警告，就说明有配置被丢弃，切勿把退出码 `0` 当合格。
+> 对目标 Unit 执行 `systemd-analyze verify <unit>` 会一并加载并校验其全部 `.d/*.conf` drop-in，规范配置应当 **完全沉默** ；只要打印了任何 `ignoring` 警告，就说明有配置被丢弃，切勿把退出码 `0` 当合格。
 
 ---
 
@@ -136,8 +136,8 @@ Unit 文件错误分为两档，排查代价天差地别：
 # 1. 磁盘合成层：确认源文件路径与最终合并文本（只读）
 systemctl cat api-server.service
 
-# 2. 静态体检：盯紧 stderr，确认无键名拼错或小节错放（只读）
-systemd-analyze verify /etc/systemd/system/api-server.service.d/10-override.conf
+# 2. 静态体检：传 Unit 名一并校验全部 .d/*.conf，盯紧 stderr（只读）
+systemd-analyze verify api-server.service
 
 # 3. PID 1 内存层：核对路径、是否待重载与当前生效属性（只读）
 systemctl show api-server.service \
@@ -163,7 +163,7 @@ APP_ENV=staging              # 进程仍为旧值 -> 只做了 daemon-reload 未
 
 对照三层输出，断点立现：`DropInPaths` 与 `NeedDaemonReload=no` 说明前两层已同步，唯独 `/proc/2418/environ` 停留在旧值。
 
-只需在变更窗口执行 `systemctl restart api-server.service`，再核对新 `MainPID` 的 `/proc/<PID>/environ` 即可完成闭环验证。
+只需在变更窗口执行 `systemctl restart api-server.service`，再核对新 `MainPID` 的 `/proc/<PID>/environ` 即可确认变更落地。
 
 > [!warning] 第一反应不要做什么
 > - **不要直接编辑 `/usr/lib/systemd/system/` 原文件** ：升级会覆盖改动，本地修改一律走 drop-in。

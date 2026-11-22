@@ -51,7 +51,7 @@ updated: 2026-11-22
 - **`System clock synchronized: yes`** ：这才是内核 `adjtimex(2)` 确认时钟已锁定的核心标志。一旦此项为 `no` ， **在修好对时之前，绝不可拿该机的墙上时钟与其他节点拼先后顺序** 。
 
 > [!note] Ubuntu 24.04 与 RHEL 9 的默认对时客户端差异
-> - **Ubuntu 24.04 LTS** ：默认预装轻量 SNTP 客户端 **`systemd-timesyncd`** （用 `timedatectl timesync-status` 查 `Packet count`）；生产通常换装 **`chrony`** （`/etc/chrony/chrony.conf`）。
+> - **Ubuntu 24.04 LTS** ：默认预装轻量 SNTP 客户端 **`systemd-timesyncd`** （用 `timedatectl timesync-status` 查 `Packet count`）；生产通常换装 **`chrony`** （`/etc/chrony/chrony.conf`，原生单元 `chrony.service`，兼容别名 `chronyd.service`）。
 > - **RHEL 9 / Rocky 9** ：默认启用 **`chrony`** （`/etc/chrony.conf`，单元 `chronyd.service`）。切勿在同一主机同时运行两套对时服务互相争改时钟。
 
 ### 2. 读懂 `chronyc tracking` 与 `chronyc sources -v`
@@ -89,7 +89,7 @@ updated: 2026-11-22
 
 时间轴对齐之后，第二个问题是“怎么看见昨晚三点发生了什么”。核心原则只有一句： **实时观测工具（`top`、`vmstat(8)`、`iostat`）永远看不到过去；历史复盘只能依赖事前采集。**
 
-这里同时提醒一个实时命令的高频口径坑：带采样间隔的 `vmstat 1 2`（见 `vmstat(8)`）或 `iostat 1 2` ， **第一行输出永远是自开机以来的历史均值** ，只有从第二行起才是当前这一秒的瞬时值。把开机均值当成此刻状态，极易把突发尖峰抹平。
+顺带留意一个高频口径坑：`vmstat 1 2` 与 `iostat 1 2` 的 **首行均为开机以来均值** ，从第二行起才是瞬时采样（详尽联查见 [CPU 与内存子系统的经典观测联查](../12_性能分析方法论与经典子系统观测/03_CPU与内存子系统的经典观测联查.md) ）。
 
 Linux 单机最轻量的本地历史记录仪是 **`sysstat`** 工具集。它在底层串起“定时采集 → 二进制落盘 → 按窗回放”三条环节：
 
@@ -101,7 +101,7 @@ flowchart LR
   C --> D["sar 按窗口历史回溯 · -u / -r / -b / -n DEV / -q"]
   C --> E["sadf -d 导出 CSV （注意恒定 UTC）"]
 ```
-*图 11-03-01：`sysstat` 本地历史采集与回放主线——“装了软件包”不等于“正在采集”，“正在采集”不等于“落在保留期内”，排障前必须先验 `saDD` 文件与 `HISTORY=`。*
+*图 11-03-01：`sysstat` 本地历史采集与回放主线——装了软件包仍须确认采集定时已启用且落盘在保留期内，排障前务必先核验 `saDD` 文件与 `HISTORY=`。*
 
 部署和排障 `sysstat` 须核实三项落地项（RHEL 9 配置位于 `/etc/sysconfig/sysstat` 、数据在 `/var/log/sa/`）：
 
@@ -165,9 +165,9 @@ Leap status     : Normal
 ^+ ntp-core-02.internal   1   6   377    39   +180us[ +180us] +/-  620us
 
 # sar -u 与 -q 回溯（03:10 出现明显 %iowait 与 blocked 尖峰）
-03:00:01        CPU     %user   %system   %iowait    %steal     %idle
-03:10:01        all     14.20      6.15     42.80      0.00     36.85   # I/O 等待飙高
-03:20:01        all      9.40      3.10      1.20      0.00     86.30   # 随后恢复正常
+03:00:01        CPU     %user     %nice   %system   %iowait    %steal     %idle
+03:10:01        all     14.20      0.00      6.15     42.80      0.00     36.85   # I/O 等待飙高
+03:20:01        all      9.40      0.00      3.10      1.20      0.00     86.30   # 随后恢复正常
 
 03:00:01      runq-sz  plist-sz   ldavg-1   ldavg-5  ldavg-15   blocked
 03:10:01            3       418      6.42      2.85      1.20         7   # 7 个任务处于 D 态阻塞

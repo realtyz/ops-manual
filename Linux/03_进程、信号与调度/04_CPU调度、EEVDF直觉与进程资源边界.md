@@ -13,9 +13,9 @@ updated: 2026-11-22
 
 # CPU 调度、EEVDF 直觉与进程资源边界
 
-生产值班时常撞见两类运行期难题：一是一台 8 核主机总 CPU 占用才 55% ，只要后台报表批处理启动，在线接口的 P99 延迟就飙出几十毫秒毛刺；二是服务报 `Too many open files` ，管理员改完 `/etc/security/limits.conf` 又敲了 `ulimit -n 65535` ，重启后依旧报错。
+一台 8 核主机的平均 CPU 利用率还停在 `55%` ，后台报表一跑起来，在线接口的 P99 延迟就能甩出几十毫秒毛刺；另一边，服务报 `Too many open files` ，管理员改完 `/etc/security/limits.conf` 再敲 `ulimit -n 65535` ，重启后报错照旧。
 
-前者考验你对现代 Linux **CPU 调度器与上下文切换** 的直觉，后者考验你对 **单进程资源边界（`RLIMIT`）生效链** 的精准拿捏。
+把平均算力当成延迟保障、把登录会话上限当成守护进程上限，是运行期最常见的两处直觉错位。本篇从 Linux 6.6+ 默认调度器 **EEVDF** 讲到单进程 **`RLIMIT` 生效链** ，把这两层运行期机制彻底对齐。
 
 ---
 
@@ -63,17 +63,17 @@ Linux 2.6.23 到 6.5 长期采用 **CFS（Completely Fair Scheduler，完全公�
 3. **虚拟截止时间（Virtual Deadline，`vd`）** ：在所有 **合格** 任务中，EEVDF 总是挑出 **虚拟截止时间最早** 的先上核：
 
 $$
-\text{vd}_i = \text{ve}_i + \frac{\text{slice}_i}{w_i}
+\text{vd}_i = \text{ve}_i + \text{slice}_i \times \frac{w_0}{w_i}
 $$
 
-其中 $\text{ve}_i$ 为合格虚拟时刻（对应 `vruntime` ）， $\text{slice}_i$ 为时间片长度， $w_i$ 为 `nice` 权重。
+其中 $\text{ve}_i$ 为合格虚拟时刻（对应 `vruntime` ）， $\text{slice}_i$ 为时间片长度， $w_0 = 1024$ 为基准权重（`NICE_0_LOAD`）， $w_i$ 为任务当前 `nice` 权重。当 `nice = 0` 时 $w_i = w_0 = 1024$ ，虚拟时间与物理时间呈 `1:1` 推进。
 
 ```mermaid
 flowchart TD
   accDescr: Linux 6.6+ EEVDF 调度器的核心选核循环：筛选 lag 大于等于零的合格任务，按最早虚拟截止时间挑中任务上 CPU，执行并更新虚拟运行时间与滞后量后重新入队。
   A["就绪队列可运行任务"] --> B{"检查合格性 · lag ≥ 0 ?"}
   B -- "否（已超支）" --> A
-  B -- "是（合格候选）" --> C["计算虚拟截止时间 · vd = ve + slice / w"]
+  B -- "是（合格候选）" --> C["计算虚拟截止时间 · vd = ve + slice × (w0 / w)"]
   C --> D["挑选 vd 最早的任务上 CPU"]
   D --> E["执行并更新 vruntime 与 lag"]
   E --> A
@@ -93,7 +93,7 @@ flowchart TD
 
 > [!note] 发行版内核差异：RHEL 9 / Rocky 9 仍使用 CFS
 > RHEL 9 与 Rocky 9 主线基于 **Linux 5.14** 内核，默认调度器仍为传统 **CFS** ，`/proc/<pid>/sched` 中不含 EEVDF 的 `se.deadline` / `se.slice` 与 `base_slice_ns` 。
-> 不过两代调度器对上层暴露的 `nice`、`renice`、`taskset`、`pidstat` 及运行队列饱和判据完全一致，排障套路无缝通用。
+> 不过两代调度器对上层暴露的 `nice`、`renice`、`taskset`、`pidstat` 及运行队列饱和判据完全一致，排障路径完全通用。
 
 ---
 
@@ -107,7 +107,7 @@ flowchart TD
 
 ### 2. 单进程资源边界：`RLIMIT` 软硬限制与生效链
 
-内核通过 **`RLIMIT_*`** （`setrlimit(2)`）为单个进程设立资源红线，每项分 **软限制** （当前生效警戒线）与 **硬限制** （软限制天花板； **无 `CAP_SYS_RESOURCE` 时调低硬限制不可逆，只能重启恢复** ）。
+内核通过 **`RLIMIT_*`** （`setrlimit(2)`）为单个进程设立资源红线，每项分 **软限制** （当前生效警戒线）与 **硬限制** （软限制上界； **无 `CAP_SYS_RESOURCE` 时调低硬限制不可逆，只能重启恢复** ）。
 
 | 限制项（`ulimit`） | 约束对象 | 撞顶表现与关键边界 |
 | --- | --- | --- |
@@ -118,7 +118,7 @@ flowchart TD
 | **`RLIMIT_CORE`（`-c`）** | core 转储最大字节数 | `0` 表示不落盘（经管道收集器转发时不受此限） |
 | **`RLIMIT_MEMLOCK`（`-l`）** | 允许锁定的物理内存字节数 | 影响 `mlock`、数据库锁页及 eBPF / RDMA 场景 |
 
-牢记三条边界铁律，根治“改完不生效”：
+牢记三条生效边界，根治“改完不生效”：
 
 1. **`ulimit` 只改当前 shell 及后续子进程** ，对已运行的守护进程零影响。
 2. **`/etc/security/limits.conf` 对 systemd 服务无效** ——它仅在 PAM 登录会话生效，systemd 托管服务须在 unit 中写 `LimitNOFILE=` 等指令（见 [服务资源约束与安全沙箱](../10_systemd、服务托管与定时任务/03_服务资源约束与安全沙箱.md) ）。
@@ -177,12 +177,13 @@ prlimit --pid 2418 --nofile --nproc --as
 sysctl fs.nr_open fs.file-max
 ```
 
-典型输出与在线应急调高（后续同步持久化到 systemd unit）：
+典型输出节选与在线应急调高（后续同步持久化到 systemd unit）：
 
 ```text
+# prlimit 与 sysctl 输出节选
 RESOURCE DESCRIPTION               SOFT      HARD UNITS
 NOFILE   max number of open files  1024      4096 files    # 软上限仅 1024，高并发下易报 EMFILE
-NPROC    max number of processes  63508     63508 processes
+NPROC    max number of processes 127306    127306 processes
 fs.nr_open = 1048576                                       # 单进程 NOFILE 不可逾越的硬顶
 ```
 
@@ -200,14 +201,14 @@ prlimit --pid 2418 --nofile      # 复核生效值（也可读 /proc/2418/limits
 ---
 
 > [!summary] 本篇骨架结论
-> 1. 排查 CPU 争抢应看每核占用与 `nvcswch/s`（非自愿切换）；Linux 6.6+ 默认 **EEVDF** 通过 `lag ≥ 0` 守住公平、以 `vd = ve + slice / w` 优先调度短时间片任务，缓解混跑尾延迟（RHEL 9 仍为 CFS）。
+> 1. 排查 CPU 争抢应看每核占用与 `nvcswch/s`（非自愿切换）；Linux 6.6+ 默认 **EEVDF** 通过 `lag ≥ 0` 守住公平、以 `vd = ve + slice × (w0 / w)` 优先调度短时间片任务，缓解混跑尾延迟（RHEL 9 仍为 CFS）。
 > 2. `taskset` 管核间亲和，`RLIMIT` 管单进程硬软边界；线上核验一律看 `/proc/<pid>/limits` 与 `prlimit` ，应急可用 `prlimit` 热调，多进程组隔离交由下一章 Namespace 与 cgroup v2 承接。
 
-全章四条主线已全部打通。下一篇 [进程状态、信号与调度异常的综合检验](99_进程状态、信号与调度异常的综合检验.md) 将脱离实机，用三套脱敏现场证据包检验你的实战推理能力。
+任务模型、回收链、信号位图与调度边界都在纸面上站稳了，下面换成不给提示的现场诊断——翻开 [进程状态、信号与调度异常的综合检验](99_进程状态、信号与调度异常的综合检验.md) ，直接对着僵尸风暴、批量 `D` 态与容器 30 秒强杀三组证据推演根因。
 
 > [!info]- 参考资料
 > - **EEVDF 调度器官方文档** ：[Linux Kernel EEVDF Scheduler](https://docs.kernel.org/scheduler/sched-eevdf.html)
-> - **传统 CFS 调度器设计文档** ：[Linux Kernel CFS Scheduler](https://docs.kernel.org/scheduler/sched-design-CFS.html)
+> - **传统 CFS 调度器设计文档** ：[Linux Kernel 6.8 CFS Scheduler](https://docs.kernel.org/6.8/scheduler/sched-design-CFS.html)
 > - **CPU 调度策略与 `nice` 权重** ：[sched(7) — Linux manual page](https://man7.org/linux/man-pages/man7/sched.7.html)
 > - **亲和性与实时限制工具** ：[taskset(1)](https://man7.org/linux/man-pages/man1/taskset.1.html) · [prlimit(1)](https://man7.org/linux/man-pages/man1/prlimit.1.html)
 > - **`RLIMIT` 系统调用与 `/proc` 接口** ：[getrlimit(2)](https://man7.org/linux/man-pages/man2/getrlimit.2.html) · [proc_pid_limits(5)](https://man7.org/linux/man-pages/man5/proc_pid_limits.5.html)

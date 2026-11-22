@@ -13,11 +13,11 @@ updated: 2026-11-22
 
 真实生产故障从不会在告警短信里写明“请翻阅第 06 章”。往往同时亮起多条跨进程、内存、存储、网络、systemd 与安全的红灯，且一半大盘指标看似风平浪静。
 
-下面两套压轴大题 **不提前标注归属子系统** ，仅给出脱敏现场混合只读证据包。请独立写下根因定性、排除依据、处置顺序与 **「第一反应不要做什么」** ，再展开折叠块核对。
+下面两套综合大题 **不提前标注归属子系统** ，仅给出脱敏现场混合只读证据包。请独立写下根因定性、排除依据、处置顺序与 **「第一反应不要做什么」** ，再展开折叠块核对。
 
 ---
 
-## 压轴检验一：安全加固六天后，`app-node-01` 全量 502 且重启失败，磁盘与内存却均充裕
+## 综合检验一：安全加固六天后，`app-node-01` 全量 502 且重启失败，磁盘与内存却均充裕
 
 ### 现场背景与混合证据包
 
@@ -75,7 +75,7 @@ Nov 22 04:00:03 kernel: audit: apparmor="DENIED" operation="unlink" profile="ord
 
 1. 还原这条跨越安全、变更脚本、定时任务、存储、systemd 与网络表象的完整因果链，指出证据 1 的排除项与转折点。
 2. 清理 `640` 万小文件为何严禁直接 `rm -rf /var/lib/order-worker/spool/*` ？修完后为何直接 `systemctl start` 仍可能触发 `start-limit-hit` ？
-3. 给出彻底防复发的四维闭环动作及第一反应禁令。
+3. 给出彻底防复发的四维治理动作及第一反应禁令。
 
 > [!example]- 参考推理（点击展开）
 > **1. 完整六环因果链与排除法**
@@ -91,14 +91,14 @@ Nov 22 04:00:03 kernel: audit: apparmor="DENIED" operation="unlink" profile="ord
 > - **安全清理** ：留样本后用 `find ... -maxdepth 1 -type f -mtime +1 -delete` 或 `ionice -c 3` 分批限速删除，边删边查 `df -i /var` 。
 > - **解除限流锁** ：先执行 **`systemctl reset-failed api-server.service`** 清零失败计数，再 `systemctl start` 并核验 `ss -lnt` 与真实请求。
 >
-> **3. 防复发闭环与第一反应禁令**
+> **3. 防复发治理与第一反应禁令**
 > - 修正 AppArmor 策略放行目标目录 `unlink` 并验证审计零拒绝；脚本加 `set -euo pipefail` ，严禁吞 `stderr` 与硬写 `exit 0` 。
 > - 监控补齐 `df -i`（`IUse%`）告警与清理任务失败告警。
 > - **第一反应不要做什么** ：不要见 502 就盲调网关或关掉全局 AppArmor；不要只看 `df -h` 跳过 `df -i` 。
 
 ---
 
-## 压轴检验二：VIP 入口响应突增至 1.8 秒且间歇超时，宿主机 CPU 与内存均值均低于 40%
+## 综合检验二：VIP 入口响应突增至 1.8 秒且间歇超时，宿主机 CPU 与内存均值均低于 40%
 
 ### 现场背景与混合证据包
 
@@ -114,7 +114,7 @@ Nov 22 04:00:03 kernel: audit: apparmor="DENIED" operation="unlink" profile="ord
 
 # ss -lnt sport = :443 与 nstat（60 秒增量）
 LISTEN  Recv-Q=0  Send-Q=4096  0.0.0.0:443
-TcpExtListenOverflows=0  |  TcpExtListenDrops=0  |  IpExtInNoRoutes=0
+TcpExtListenOverflows=0  |  TcpExtListenDrops=0  |  TcpExtIPReversePathFilter=0  |  IpExtInNoRoutes=0
 ```
 
 **证据 2：内核日志、连接跟踪与抓包对照**
@@ -139,7 +139,7 @@ memory.stat:      anon=1.80 GiB  file=82 MiB  slab=28 MiB
 memory.events（60 秒）: high=+842  max=0  oom_kill=0
 memory.pressure:  some avg10=34.20   full avg10=16.80
 
-# worker 进程 wchan 抽样：4813 D gateway-proxy mem_cgroup_throttle_swaprate
+# worker 进程 wchan 抽样：4813 D gateway-proxy mem_cgroup_handle_over_high
 ```
 
 ### 请你作答
@@ -154,7 +154,7 @@ memory.pressure:  some avg10=34.20   full avg10=16.80
 > - **瓶颈二（已连请求 `1.82 s` 尾延迟，Ch 04 / 05 / 12）** ：`gateway-proxy` 在宿主机宽裕假象下同时撞两道 cgroup v2 墙：
 >   - **CPU 周期冻结** ：`8` worker 撞 `2` 核配额，65% 周期硬节流，组级 `cpu.pressure full 42.8%` ；
 >   - **内存软限停顿** ：`anon` 达 `1.80 GiB` 使总用量越过 `memory.high`（`1.75 GiB`），60 秒触发 `842` 次同步回收限速（`memory.pressure some 34.2%`）。
-> - **排除依据** ：`nvme0n1 w_await 0.72 ms` 排除磁盘；仅 `app-node-01` 持 VIP 排除脑裂；`IpExtInNoRoutes=0` 排除路由丢包；`ListenOverflows=0` 排除全连接溢出。
+> - **排除依据** ：`nvme0n1 w_await 0.72 ms` 排除磁盘；仅 `app-node-01` 持 VIP 排除脑裂；`TcpExtIPReversePathFilter=0` 与 `IpExtInNoRoutes=0` 排除路由与 `rp_filter` 丢包；`ListenOverflows=0` 排除全连接溢出。
 >
 > **2. 为何丢包 2840 个而监听队列计数全是 `0`**
 > - 协议栈收包先过网卡驱动（故 `tcpdump` 见 SYN），再过 **Netfilter `PREROUTING` 与 `conntrack` 建表** ，之后才进 TCP 监听队列。
@@ -175,7 +175,7 @@ memory.pressure:  some avg10=34.20   full avg10=16.80
 
 ```mermaid
 flowchart TD
-  accDescr: Linux 全书 15 章四阶段知识收官全景图：第一阶段筑牢系统分层、引导留证、进程调度与隔离地基；第二阶段打通内存、存储与网络三大数据面；第三阶段以安全边界、systemd 服务托管与日志时钟 PSI 观测托稳生产；第四阶段以 USE 方法论、深度追踪、主机高可用安全变更及跨子系统事故串联构成持续反哺闭环。
+  accDescr: Linux 全书 15 章四阶段知识收官全景图：第一阶段筑牢系统分层、引导留证、进程调度与隔离地基；第二阶段打通内存、存储与网络三大数据面；第三阶段以安全边界、systemd 服务托管与日志时钟 PSI 观测托稳生产；第四阶段以 USE 方法论、深度追踪、主机高可用安全变更及跨子系统事故串联构成持续反哺体系。
 
   subgraph P1["第一阶段：主机全景、启动与隔离地基（Ch 01–04）"]
     A1["系统分层 · ELF · 操作纪律 · 启动链与 kdump"]
@@ -208,7 +208,7 @@ flowchart TD
 > [!summary] 全书终章寄语
 > 成熟的 Linux 基础设施工程师，不会迷信单一监控面板，也不会在证据未齐时盲目重启—— **看报错先追上游因果，看容器先映射宿主机 cgroup，看容量兼顾数据块、inode 与连接表，动手变更前永远焊死只读快照与回退退路。** 带着这套全局心智模型，无论守卫单机 Linux 还是进阶 [Kubernetes](../../Kubernetes/00_简介.md) 与 [AI-Infra](../../AI-Infra/00_学习大纲.md) ，你都已立于坚实底座之上。
 
-全书 15 章至此圆满收官；随时可回访 [Linux 学习大纲](../00_学习大纲.md) 与 [00_全书基线与术语速查.md](../00_全书基线与术语速查.md) 速查主定义与排障口径。
+全书 15 章至此全部收官；随时可回访 [Linux 学习大纲](../00_学习大纲.md) 与 [00_全书基线与术语速查.md](../00_全书基线与术语速查.md) 速查主定义与排障口径。
 
 > [!info]- 参考资料
 > - **Linux 6.8 内核管理文档总览** ：[The Linux Kernel 6.8 Administration Guide](https://docs.kernel.org/6.8/admin-guide/index.html)

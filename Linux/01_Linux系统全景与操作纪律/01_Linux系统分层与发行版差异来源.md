@@ -45,9 +45,9 @@ updated: 2026-11-21
 
 日常程序极少直接手写系统调用号，而是调用 **C 标准库（glibc 或 musl）** 封装的函数（如 `open()`、`execve()`、`socket()`），由 C 库完成参数打包、触发陷入并写入错误码 `errno`。
 
-### 3. 为何老二进制能跨发行版跑，新二进制常卡在 glibc
+### 3. 为何旧的二进制能跨发行版跑，新的二进制常卡在 glibc
 
-Linux 内核社区长期恪守铁律： **绝不破坏用户态 ABI（Never break userspace）。** 已有的系统调用语义与 `/proc`、`/sys` 接口保持向后兼容演进。
+Linux 内核社区长期坚守一条工程准则： **绝不破坏用户态 ABI（Never break userspace）。** 已有的系统调用语义与 `/proc`、`/sys` 接口保持向后兼容演进。
 
 但这道承诺止步于内核边界。 **glibc 属于用户态** ，其版本由发行版决定。动态链接程序编译时会写入所需符号版本（如 `GLIBC_2.38`），拷贝到 glibc 更老的主机上，加载器就会直接拒绝启动。
 
@@ -146,7 +146,7 @@ none
 # 区分“找不到命令”与“权限不足”，核对本机前端与真实包归属
 command -v firewall-cmd ufw nft           # 查清本机实际安装哪个防火墙前端
 type ss                                   # 区分外部二进制、别名与函数
-echo "$PATH"                              # 普通用户 PATH 常缺 /usr/sbin，切勿误判无权限
+echo "$PATH"                              # 部分发行版（如 Debian）普通用户缺 /usr/sbin，Ubuntu 默认包含
 dpkg -S "$(readlink -f "$(command -v ss)")"  # DEB 系查包归属（RPM 系用 rpm -qf）
 ```
 
@@ -160,7 +160,7 @@ ss is /usr/bin/ss
 iproute2: /usr/bin/ss
 ```
 
-`command -v` 无输出说明未安装或不在 `PATH`（权限不足报 `Permission denied`）。查阅手册时留意 `man` 分节：`1` 用户命令、`2` 系统调用、`3` 库函数、`5` 配置文件、`8` 管理命令（如 `man 8 ss`）。
+`command -v` 无输出说明未安装或不在 `PATH`（部分发行版如 Debian 的普通用户默认缺 `/usr/sbin`，而 Ubuntu 24.04 默认已包含；权限不足则会报 `Permission denied`）。查阅手册时留意 `man` 分节：`1` 用户命令、`2` 系统调用、`3` 库函数、`5` 配置文件、`8` 管理命令（如 `man 8 ss`）。
 
 > [!tip] 跨主机比较结论，先对齐四项基线
 > 发行版、内核、systemd 与 cgroup 版本四者相互独立。尤其是 cgroup 版本不能靠发行版名反推，一律以 `stat -fc %T /sys/fs/cgroup` 现场结果为准。

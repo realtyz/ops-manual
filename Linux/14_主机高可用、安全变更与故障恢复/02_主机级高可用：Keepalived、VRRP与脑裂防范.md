@@ -53,10 +53,10 @@ Linux 主机层实现地址漂移的标准组合是 **VRRP（Virtual Router Redu
 - **故障判定时延** ：MASTER 每隔 `advert_int` 秒发送通告心跳；若 BACKUP 在 **Master_Down_Interval** 内收不到通告，即判定主节点失效并接管 VIP：
 
 $$
-\text{Master\_Down\_Interval} = 3 \times \text{Advert\_Int} + \text{Skew\_Time}, \qquad \text{Skew\_Time} = \frac{256 - \text{Priority}}{256}\ \text{s}
+\text{Master\_Down\_Interval} = 3 \times \text{Advert\_Int} + \text{Skew\_Time}, \qquad \text{Skew\_Time} = \frac{256 - \text{Priority}}{256} \times \text{Master\_Adver\_Interval}
 $$
 
-当 `advert_int = 1` 秒、备机 `priority = 90` 时，`Skew_Time` 约 `0.65` 秒，主节点掉电后约 **`3.65` 秒** 由备机接管。多台备机共存时，高优先级备机的 `Skew_Time` 更短，能抢先接管避免并发冲突。
+（上式为 VRRPv3 通用口径；当 `advert_int = 1 s` 时与 VRRPv2 固定 `1 s` 口径数值完全一致。）当 `advert_int = 1` 秒、备机 `priority = 90` 时，`Skew_Time` 约 `0.65` 秒，主节点掉电后约 **`3.65` 秒** 由备机接管。多台备机共存时，高优先级备机的 `Skew_Time` 更短，能抢先接管避免并发冲突。
 
 ### 2. VIP 漂移的关键一跃：免费 ARP（GARP）刷新
 
@@ -165,20 +165,22 @@ ip -4 -brief addr show dev eth0
 # 2. 查 Keepalived 状态迁移日志，确认哪侧新升为 MASTER（只读）
 journalctl -u keepalived --since "30 min ago" --no-pager | grep -E 'MASTER|BACKUP|FAULT|script'
 
-# 3. 抓 VRRP 协议 112 报文，判定是双发双收还是只发不收（只读）
+# 3. 抓 VRRP 协议 112 报文，判定对端通告是否已抵达网卡驱动层（只读）
 tcpdump -ni eth0 proto 112 -c 10
 
-# 4. 查 nftables 入站策略是否默认 drop 且漏放行协议 112（只读）
-nft list ruleset | grep -Ei 'vrrp|112|224\.0\.0\.18|policy drop'
+# 4. 查 nftables 入站策略是否默认 drop、计数持续增长且漏放行协议 112（只读）
+nft -a list ruleset | grep -Ei 'vrrp|112|224\.0\.0\.18|policy drop|counter'
 ```
 
 同步在网关或第三台主机上跑 `ip neigh show 10.20.0.100` ，观察 `lladdr` 是否在两台主机 MAC 间跳变即可坐实。
 
-若在 `app-node-01` 抓包只见本机发出 `proto 112` 却收不到 `10.20.0.11` 的通告，且 `nftables` `input` 链默认 `drop` ，只需精准放行对端 VRRP 心跳即可恢复选举收敛：
+回忆 [第 08 章的分层抓包切入点](../08_防火墙、连接跟踪与网络排障/04_分层网络排障与抓包证据链.md) ：收包路径上 `tcpdump` 挂在 `ptype_all` ，早于 `Netfilter INPUT` 链。因此当双机仅是 `nftables input` 链默认 `drop` 漏放协议 `112` 时， **双机 `tcpdump -ni eth0 proto 112` 均双向可见对端 VRRP 通告，但 `keepalived` 仍报接收超时且默认 `drop` 计数不断增长** 。
+
+只有抓包呈“只发不收”时，才指向二层禁组播或对端 `output` 拦截。补上精准放行规则并核对计数递增后，选举即自动收敛：
 
 ```nft
-# 在 nftables inet filter input 链放行双机 VRRP 协议（协议号 112）
-ip saddr { 10.20.0.10, 10.20.0.11 } ip protocol vrrp accept
+# 在 nftables inet filter input 链放行双机 VRRP 协议（协议号 112）并带 counter 供验收
+ip saddr { 10.20.0.10, 10.20.0.11 } ip protocol vrrp counter accept
 ```
 
 ### 2. 防脑裂的四道工程护栏
@@ -207,12 +209,12 @@ ip saddr { 10.20.0.10, 10.20.0.11 } ip protocol vrrp accept
 > [!summary] 本篇骨架结论
 > 1. 高可用只认 **“拔掉一台还剩多少能力、多久切完、连接与数据怎样”** ，且必须排查最易漏掉的 **共享依赖故障域** 。
 > 2. VRRP 走专属 **IP 协议号 `112`** ，经 `Master_Down_Interval` 完成接管，并靠 **免费 ARP（GARP）** 刷新交换机 MAC 表与邻居缓存。
-> 3. 生产配置须配齐 **`ip_nonlocal_bind = 1`、`vrrp_script` 负权重降级与 `state BACKUP` + `nopreempt`** ；排查脑裂按 `ip addr` → `journalctl` → `tcpdump proto 112` → `nft list ruleset` 闭环定性。
+> 3. 生产配置须配齐 **`ip_nonlocal_bind = 1`、`vrrp_script` 负权重降级与 `state BACKUP` + `nopreempt`** ；排查脑裂按 `ip addr` → `journalctl` → `tcpdump proto 112` → `nft -a list ruleset` 逐层定性。
 
-双机防线立稳后，若故障来自内核升级或核心包破坏，下一篇拆解快照边界、GRUB 旧内核自动回退与恢复演练硬标准：[03_快照回滚、内核安全升级与演练验证.md](03_快照回滚、内核安全升级与演练验证.md) 。
+双机防线立稳后，若故障来自内核升级或核心包破坏，下一篇 [快照回滚、内核安全升级与演练验证](03_快照回滚、内核安全升级与演练验证.md) 将拆解快照边界、GRUB 旧内核自动回退与恢复演练硬标准。
 
 > [!info]- 参考资料
 > - **VRRP v3 协议标准** ：[RFC 5798 — Virtual Router Redundancy Protocol (VRRP) Version 3](https://datatracker.ietf.org/doc/html/rfc5798)
-> - **Keepalived 配置与 `vrrp_script`/`nopreempt` 手册** ：[keepalived.conf(5) — Keepalived Official Documentation](https://www.keepalived.org/manpage.html)
-> - **内核参数 `ip_nonlocal_bind`** ：[IP Sysctl — The Linux Kernel Documentation](https://www.kernel.org/doc/html/latest/networking/ip-sysctl.html)
+> - **Keepalived 配置与 `vrrp_script`/`nopreempt` 手册** ：[keepalived.conf(5) — Ubuntu 24.04](https://manpages.ubuntu.com/manpages/noble/en/man5/keepalived.conf.5.html)
+> - **内核参数 `ip_nonlocal_bind`** ：[Linux Kernel 6.8 — IP Sysctl](https://docs.kernel.org/6.8/networking/ip-sysctl.html)
 > - **nftables 包过滤语法** ：[nftables Official Wiki](https://wiki.nftables.org)

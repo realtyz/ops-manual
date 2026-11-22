@@ -41,7 +41,7 @@ StartLimitIntervalSec=60s
 **证据 2：`systemd-analyze verify` 与 `systemctl show` 输出**
 
 ```text
-# systemd-analyze verify /etc/systemd/system/api-server.service.d/10-limits.conf ; echo "exit=$?"
+# systemd-analyze verify api-server.service ; echo "exit=$?"
 /etc/systemd/system/api-server.service.d/10-limits.conf:3: Unknown key name 'StartLimitBurst' in section 'Service', ignoring.
 /etc/systemd/system/api-server.service.d/10-limits.conf:4: Unknown key name 'StartLimitIntervalSec' in section 'Service', ignoring.
 exit=0
@@ -80,7 +80,7 @@ Max open files            1024                 524288               files
 >
 > **3. `verify` 退出码 `0` 掩盖了小节写错导致的静默丢弃**
 > - `StartLimitBurst=` 与 `StartLimitIntervalSec=` 属 **`[Unit]`** 小节，误写进 `[Service]` 会被静默忽略，而 `verify` 仅打警告仍返回 `0`。
-> - **修复动作** ：把两个节流键移回 `[Unit]`，运行 `systemd-analyze verify` 确认无任何输出，依次执行 `daemon-reload` 与 `restart`。
+> - **修复动作** ：把两个节流键移回 `[Unit]`，运行 `systemd-analyze verify api-server.service` 确认无任何输出，依次执行 `daemon-reload` 与 `restart`。
 > - **验收标准** ：核对新 `MainPID` 的 `/proc/<NewPID>/limits` 软硬均为 `65536`，并用 `systemctl show -p StartLimitBurst` 确认限流生效。
 > - **第一反应不要做什么** ：不要改 `limits.conf` 调服务句柄；不要迷信 `daemon-reexec` 能热更新旧进程 rlimit；不要只看 `verify` 退出码。
 
@@ -170,9 +170,9 @@ StartLimitIntervalUSec=10s
 
 ### 现场背景与证据包
 
-周一巡检在 `app-node-01` 上同时发现两起定时任务异常：
+周日晚 `21:00` 巡检在 `app-node-01` 上同时发现两起定时任务异常：
 - 异常一：每日 `02:30` 运行的订单备份任务 `/etc/cron.d/order-backup` 连续三天没有生成归档文件，但运维用 `ops` 账号登录 SSH 手工复制命令行执行，完全成功。
-- 异常二：迁移到 systemd 的报表同步任务 `report-sync.timer` 约定每日 `03:00` 执行。周日 `02:50–03:15` 主机曾因机柜维护计划关机，开机后该任务一整天没有补跑；运维查 `journalctl -u report-sync.timer` 也没看到任何业务报错，并且发现平时它总是在 `03:00:42` 左右才触发，而非准点 `03:00:00`。
+- 异常二：迁移到 systemd 的报表同步任务 `report-sync.timer` 约定每日 `03:00` 执行。周日 `02:50–03:15` 主机曾因机柜维护计划关机，开机后直到晚间巡检该任务始终没有补跑；运维查 `journalctl -u report-sync.timer` 也没看到任何业务报错，并且发现平时它总是在 `03:00:42` 左右才触发，而非准点 `03:00:00`。
 
 **证据 1：`/etc/cron.d/order-backup` 与 `backup-orders.sh` 片段**
 
@@ -205,8 +205,8 @@ OnCalendar=*-*-* 03:00:00
 WantedBy=timers.target
 
 # systemctl list-timers report-sync.timer --no-pager
-NEXT                        LEFT     LAST                        PASSED   UNIT              ACTIVATES
-Mon 2026-11-22 03:00:42 CST 6h left  Sat 2026-11-20 03:00:42 CST 1d ago   report-sync.timer report-sync.service
+NEXT                         LEFT      LAST                         PASSED         UNIT              ACTIVATES
+Mon 2026-11-23 03:00:42 CST  6h left   Sat 2026-11-21 03:00:42 CST  1 day 18h ago  report-sync.timer report-sync.service
 ```
 
 ### 请你作答
@@ -230,3 +230,13 @@ Mon 2026-11-22 03:00:42 CST 6h left  Sat 2026-11-20 03:00:42 CST 1d ago   report
 > - **启用验证** ：用 `systemd-analyze calendar` 校验后再 `systemctl enable --now order-backup.timer`（`.service` 保持 `static`）。
 > - **未来下线动作** ：停用禁用后必跑 `systemctl clean --what=state order-backup.timer` 删掉 `stamp` 文件，防止日后复用同名 timer 意外补跑。
 > - **第一反应不要做什么** ：不要见没产物就重启 `cron.service`；不要在 crontab 裸写 `date +%F`；不要查 `.timer` 代替 `.service` 日志。
+
+完成这三套推演后，你已将第 10 章的配置生效链、依赖就绪判定、资源约束沙箱与定时任务排障方法全部落地。下一章可衔接 [单机日志链、历史基线与指标采集](../11_单机日志链、历史基线与指标采集/00_内容大纲.md) ，继续打通单机日志持久化、轮转、时钟基线与历史回溯。
+
+> [!info]- 参考资料
+> - **Unit 搜索路径、Drop-in 与 `StartLimit*` 规范** ：[systemd.unit(5) — freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/systemd.unit.html)
+> - **`Type=`、`NotifyAccess=` 与 `Restart*` 权威说明** ：[systemd.service(5) — freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/systemd.service.html)
+> - **执行环境与 `Limit*=` 资源约束手册** ：[systemd.exec(5) — freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/systemd.exec.html)
+> - **`daemon-reload`、`daemon-reexec` 与 `clean` 语义** ：[systemctl(1) — freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/systemctl.html)
+> - **Unit 静态校验工具（`verify`）** ：[systemd-analyze(1) — freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/systemd-analyze.html)
+> - **定时器与传统 `crontab` 规范** ：[systemd.timer(5) — freedesktop.org](https://www.freedesktop.org/software/systemd/man/latest/systemd.timer.html) · [crontab(5) — Linux manual page](https://man7.org/linux/man-pages/man5/crontab.5.html)

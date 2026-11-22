@@ -12,9 +12,9 @@ updated: 2026-11-21
 
 # 定时任务、Socket 激活与临时文件治理
 
-除了常驻后台的业务守护进程，一台生产主机里还有三类“平时看不见、出事最磨人”的对象：凌晨按点触发的定时任务、靠第一个网络请求按需唤醒的 Socket 服务，以及每天悄悄扫地清盘的临时文件规则。
+运维现场常会接连撞上三道怪墙：备份脚本在 SSH 里手工跑百分百成功，塞进 `/etc/cron.d/` 却每晚无声失败；`ss -lntp` 明明显示端口在监听，`systemctl status` 却是 `inactive (dead)`；`/tmp` 里四十天前改过的文件纹丝不动，服务放进去的临时锁文件反倒被清掉了。
 
-值班时常会连撞三道墙：备份脚本在 SSH 里手工跑百分之百成功，塞进 `/etc/cron.d/` 却每晚无声失败；`ss -lntp` 明明显示端口在监听，`systemctl status` 却是 `inactive (dead)`；`/tmp` 里四十天前改过的文件纹丝不动，服务自己放进去的临时锁文件反倒被清掉了。把这三套机制的原理与边界一次理清，就能彻底告别这类悬案。
+三桩悬案背后对应 systemd 治理体系里三套容易被忽略的组件——定时任务（`systemd.timer` vs `cron`）、Socket 激活与 `tmpfiles.d`。把它们的触发链与边界理清，才能彻底告别盲猜。
 
 ---
 
@@ -86,7 +86,7 @@ WantedBy=timers.target
 
 运维巡检时偶尔会撞见一件怪事：`ss -lntp` 显示某端口正处于 `LISTEN` 状态，但 `systemctl status` 查看对应服务却是 `inactive (dead)`。先别急着当成入侵或幽灵进程——这往往是 systemd 的 **Socket 激活（Socket Activation）** 在工作。
 
-其本质是把“持口监听”和“运行服务”拆成两个 Unit：开机时 PID 1 依 `<name>.socket` 提前绑定端口，此时 `<name>.service` 保持 `inactive` 不占内存。
+它的做法是把“持口监听”和“运行服务”拆成两个 Unit：开机时 PID 1 依 `<name>.socket` 提前绑定端口，此时 `<name>.service` 保持 `inactive` 不占内存。
 
 首个客户端连接到达后，内核在监听队列缓冲连接，PID 1 瞬间拉起 `<name>.service` 并经 `sd_listen_fds(3)` 移交监听描述符，客户端无感知完成建连。
 
@@ -141,9 +141,9 @@ sequenceDiagram
 
 ---
 
-## 四、现场实证：三类机制的一键只读核验
+## 四、现场实证：三类机制的只读核验
 
-在 `app-node-01` 上排查定时任务、Socket 激活与 `/tmp` 清理问题，下面这套只读命令可直接闭环：
+在 `app-node-01` 上排查定时任务、Socket 激活与 `/tmp` 清理问题，下面这套只读命令可直接定位：
 
 ```bash
 # 1. 离线验证 OnCalendar 语法并推演未来 3 次触发时间（注意本机时区）

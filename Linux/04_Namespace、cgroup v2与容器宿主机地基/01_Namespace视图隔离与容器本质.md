@@ -62,7 +62,7 @@ updated: 2026-11-22
 4. **NET 的 `net.ipv4.*` 与 `net.core.*` 边界** ：绝大多数 `net.ipv4.*` 参数（端口范围、TCP 重传策略）按 NET Namespace 隔离；而 `net.core.*` 全局队列参数与物理网卡 Ring Buffer 仍属整机共享。
 
 > [!note] 第八类 Time Namespace 与 Ubuntu 24.04 非特权 UserNS 限制
-> - **Time Namespace（`CLONE_NEWTIME`，Linux 5.6+）** ：可独立偏移单调时钟与启动时长，但 **不虚拟化墙上时间 `CLOCK_REALTIME`** ，且仅能经 `unshare(2)` 持 `CAP_SYS_TIME` 创建。
+> - **Time Namespace（`CLONE_NEWTIME`，Linux 5.6+）** ：可独立偏移单调时钟与启动时长，但 **不虚拟化墙上时间 `CLOCK_REALTIME`** ；需经 `unshare(2)` 持 **`CAP_SYS_ADMIN`** 创建，仅在写入 `/proc/<pid>/timens_offsets` 调整时钟偏移时才需要 `CAP_SYS_TIME` 。
 > - **Ubuntu 24.04 默认收紧非特权 UserNS** ：为降低局部 `CAP_SYS_ADMIN` 带来的内核攻击面，Ubuntu 24.04 默认开启 `kernel.apparmor_restrict_unprivileged_userns=1` ，拦截未授权非特权 UserNS（返回 `EPERM` ）。
 
 ---
@@ -121,7 +121,7 @@ Pid:    5820
 NSpid:  5820    1                 # 左列宿主机 PID=5820，右列容器内 PID=1
 ```
 
-读懂这三行就有立竿见影的排障抓手：
+读懂这三行就能直接做出两项关键判断：
 - 若两个进程的 `net:[...]` inode 相同而 `mnt:[...]` 不同，说明它们 **共享同一网络栈但各有独立文件系统** （典型如多容器共享网络栈场景）；
 - 若 `user:[...]` 与宿主机 PID 1 完全一致，说明该容器 **未开启 USER Namespace 重映射** ，容器内 UID `0` 在内核眼中等同宿主机 UID `0`（须靠 Capabilities 与 seccomp 收敛权限）。
 
